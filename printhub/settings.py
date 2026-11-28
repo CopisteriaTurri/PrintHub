@@ -111,6 +111,12 @@ DATABASES = {
         default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}", conn_max_age=60
     )
 }
+if DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
+    # SQLite non ha lock per riga. Acquisisci il lock di scrittura all'inizio
+    # dei blocchi atomic(), prima delle letture che decidono una transizione.
+    sqlite_options = DATABASES["default"].setdefault("OPTIONS", {})
+    sqlite_options.setdefault("transaction_mode", "IMMEDIATE")
+    sqlite_options.setdefault("timeout", 20)
 
 # Canali: in memoria con un solo processo, che basta per molti agenti. Con più
 # processi serve Valkey (o Redis): la richiesta HTTP che crea un lavoro deve
