@@ -9,28 +9,23 @@
 #   CHANNEL_LAYER_URL: redis://printhub-valkey:6379/0
 #   WEB_CONCURRENCY: 4
 services:
-  printhub-db:
-    image: postgres:17
-    environment:
-      POSTGRES_DB: printhub
-      POSTGRES_USER: printhub
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?imposta POSTGRES_PASSWORD in .env}
-    volumes:
-      - /mnt/nvme/docker/printhub/postgres_data:/var/lib/postgresql/data
-    networks: [printhub]
-    restart: unless-stopped
-
   printhub:
     image: localhost:5000/printhub:latest
     env_file: .env
     environment:
-      DATABASE_URL: postgres://printhub:${POSTGRES_PASSWORD}@printhub-db:5432/printhub
+      # init_command=PRAGMA journal_mode=WAL (codificato nell'URL).
+      DATABASE_URL: sqlite:////app/db/printhub.sqlite3?init_command=PRAGMA%20journal_mode%3DWAL
+      PRINTHUB_REQUIRED_DB_FILE: /app/db/printhub.sqlite3
       MEDIA_ROOT: /app/media
     volumes:
       - /mnt/nvme/docker/printhub/media:/app/media
+      - type: bind
+        source: /mnt/nvme/docker/printhub/sqlite
+        target: /app/db
+        bind:
+          create_host_path: false
     ports:
       - "8010:8000"
-    depends_on: [printhub-db]
     networks: [printhub, cloudflared-copturri]
     restart: unless-stopped
 

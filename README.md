@@ -73,7 +73,25 @@ Test, formattazione e lint:
 
 ## Produzione
 
-`docker-compose.yml` avvia l'hub (uvicorn, HTTP e WebSocket sulla stessa porta) e Postgres. Le variabili sono in `.env`: parti da [.env.example](.env.example).
+`docker-compose.yml` avvia l'hub (uvicorn, HTTP e WebSocket sulla stessa porta)
+con SQLite. Le variabili sono in `.env`: parti da [.env.example](.env.example).
+Per un'installazione nuova, crea la directory dati e inizializza SQLite una
+volta prima di avviare il servizio:
+
+```bash
+sudo install -d -m 0700 -o 1000 /mnt/nvme/docker/printhub/sqlite
+sudo docker compose run --rm --no-deps --entrypoint python printhub manage.py migrate --noinput
+```
+
+Il file `/mnt/nvme/docker/printhub/sqlite/printhub.sqlite3` resta sull'host
+quando ricrei il container. Il Compose abilita WAL. Django usa transazioni
+`IMMEDIATE` con un timeout di 20 secondi. Questa configurazione è pensata per
+un solo host, con disco locale e un volume contenuto di scritture. SQLite
+serializza le scritture anche durante il salvataggio dei file di stampa.
+Il servizio richiede un file dati già presente per evitare che un avvio
+anticipato durante il passaggio crei un database vuoto.
+Per installazioni che usano già PostgreSQL, la procedura qui sotto va eseguita
+prima di avviare il nuovo Compose.
 
 - **Un solo processo** con canali in memoria: basta per molti agenti e qualche migliaio di lavori al giorno.
 - **Per scalare** su più processi (`WEB_CONCURRENCY > 1`) serve un channel layer condiviso: [Valkey](https://valkey.io), il fork di Redis con licenza BSD, impostando `CHANNEL_LAYER_URL=redis://…` (va bene anche Redis). Senza, l'hub si rifiuta di partire: un lavoro creato in un processo non avviserebbe l'agente collegato a un altro. Le istruzioni sono in testa a `docker-compose.yml`.
@@ -89,6 +107,98 @@ Test, formattazione e lint:
 - Dietro cloudflared, HTTPS e WebSocket (`wss://`) passano senza configurazioni particolari.
 - **Solo LAN su `http://`**: `PRINTHUB_SECURE_COOKIES=False`, altrimenti il browser non rimanda il cookie di sessione e il login all'admin fallisce. Client e agenti non usano cookie: per loro non cambia niente. Gli agenti in questo caso vogliono `allow_insecure = true` in `agent.toml`.
 - **Versione**: il builder passa `--build-arg APP_VERSION=$(git describe --tags --always)`; si vede nell'header dell'admin e in `/healthz`.
+
+### Passare da PostgreSQL a SQLite
+
+La procedura usa l'immagine PrintHub che contiene il comando
+`copy_database_to_sqlite`. Il comando richiede le stesse migrazioni applicate
+in PostgreSQL e nell'immagine. Copia e confronta tutte le righe, comprese
+credenziali, utenti, sessioni, storico e webhook, e controlla le chiavi esterne
+e l'integrità di SQLite prima di pubblicare il file. Se una verifica fallisce,
+PostgreSQL resta intatto e il file di destinazione non viene creato.
+
+1. Nella directory del progetto Compose di produzione, salva il file attuale
+   come `docker-compose.postgres.yml` prima di sostituirlo. Conserva anche
+   `POSTGRES_PASSWORD` nel `.env` usato dal vecchio Compose. Nei comandi
+   seguenti, usa lo stesso progetto Compose del deploy (lo stesso `-p`, se
+   esplicito) e adatta i percorsi al tuo host.
+
+   ```bash
+   sudo install -d -m 0700 -o 1000 /mnt/nvme/docker/printhub/sqlite
+   sudo docker compose -f docker-compose.postgres.yml run --rm --no-deps \
+     --entrypoint python printhub \
+     manage.py copy_database_to_sqlite --help
+   ```
+
+2. Sospendi l'invio dei lavori e lascia terminare quelli in corso. Sospendi anche
+   i task programmati che scrivono sul database (housekeeping e consegna
+   webhook, se pianificata). Ferma l'hub e salva PostgreSQL e il volume dei
+   file di stampa in un percorso riservato. Continua dopo che tutti i
+   comandi sono riusciti.
+
+   ```bash
+   sudo docker compose -f docker-compose.postgres.yml stop printhub
+   umask 077
+   backup=$(mktemp -d "$HOME/printhub-pre-sqlite.XXXXXX")
+   sudo docker compose -f docker-compose.postgres.yml exec -T printhub-db sh -ec \
+     'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$backup/printhub.dump"
+   sudo docker compose -f docker-compose.postgres.yml exec -T printhub-db \
+     pg_restore --file=/dev/null < "$backup/printhub.dump"
+   sudo tar -C /mnt/nvme/docker/printhub -czf - media > "$backup/media.tar.gz"
+   ```
+
+3. Con il Compose che punta ancora a PostgreSQL, esegui la copia con la nuova
+   immagine. Il container temporaneo non avvia l'hub. Attendi il messaggio
+   `Copia SQLite verificata`.
+
+   ```bash
+   sudo docker compose -f docker-compose.postgres.yml run --rm --no-deps \
+     -v /mnt/nvme/docker/printhub/sqlite:/app/db \
+     --entrypoint python printhub manage.py copy_database_to_sqlite /app/db/printhub.sqlite3
+   ```
+
+4. Usa il nuovo `docker-compose.yml`, che punta al file SQLite copiato.
+   Mantieni il mount di `/app/media`, le variabili dell'app ed eventuali
+   personalizzazioni del deploy. Verifica il mount e il database prima di
+   riavviare l'hub:
+
+   ```bash
+   sudo docker compose -f docker-compose.yml run --rm --no-deps --entrypoint sh printhub -ec \
+     'test -s /app/db/printhub.sqlite3 && python manage.py migrate --check'
+   sudo docker compose -f docker-compose.yml up -d --no-deps printhub
+   ```
+
+5. Verifica nell'admin che siano presenti agenti e lavori, controlla che un
+   agente si riconnetta e prova una stampa. Poi riattiva i task programmati e
+   l'invio dei lavori e ferma il vecchio PostgreSQL. Conserva il dump,
+   il backup dei file e la directory dati PostgreSQL.
+
+   ```bash
+   sudo docker compose -f docker-compose.postgres.yml stop printhub-db
+   ```
+
+Prima di avviare l'hub su SQLite puoi tornare alla configurazione originale
+con `sudo docker compose -f docker-compose.postgres.yml up -d printhub`.
+Dopo l'avvio su SQLite, in caso di problemi, ferma l'hub e i task programmati
+e salva una copia della directory SQLite e dei file di stampa. Prima di
+riaprire il servizio su PostgreSQL, vanno riallineate le scritture arrivate
+da quando è stata fatta la copia, comprese quelle degli agenti.
+
+#### Esito delle prove locali
+
+- Otto invii concorrenti da 1 MiB con chiavi distinte hanno impiegato 45 ms
+  di mediana e 102 ms al massimo. Otto invii con la stessa chiave hanno
+  restituito un solo lavoro e lasciato un solo file (26 ms di mediana,
+  71 ms al massimo).
+- In 20 corse tra annullamento e completamento è stato registrato un solo
+  stato finale per lavoro. Con un salvataggio rallentato artificialmente
+  di 120 ms, housekeeping e worker webhook hanno completato in circa 137 ms.
+  La prova del worker usava una risposta HTTP simulata. Nessun errore di
+  lock nelle prove.
+- Su dati di prova, sono stati ripristinati il dump PostgreSQL 17 e l'archivio
+  dei file, quindi è stata verificata la copia in SQLite. Lo stesso lavoro
+  e il file con il suo checksum risultavano leggibili anche tornando al
+  PostgreSQL originale prima di nuove scritture.
 
 ### Presenza degli agenti
 

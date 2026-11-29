@@ -100,8 +100,9 @@ già stato cancellato), poi risponde `job.ack` → `dispatched`.
   del lavoro, su cui si basa il rilevamento dei lavori bloccati
   (`Job.stalled_filter`, `dispatched`/`spooled` senza riscontri da
   `PRINTHUB_JOB_STALLED_AFTER` s).
-- Ogni transizione passa da `select_for_update` e lascia un `JobEvent`: lo
-  storico di un lavoro si ricostruisce dagli eventi, non dai log.
+- Ogni transizione avviene in una transazione e lascia un `JobEvent`. Su
+  PostgreSQL `select_for_update` blocca la riga, su SQLite `BEGIN IMMEDIATE`
+  serializza le scritture. Lo storico di un lavoro si ricostruisce dagli eventi.
 - `job.reject` con `busy` lascia il lavoro in coda (solo un evento); con
   qualsiasi altro codice lo fa fallire.
 

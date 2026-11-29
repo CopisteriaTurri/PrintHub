@@ -5,7 +5,7 @@ from django.db import migrations
 
 def create_status(apps, schema_editor):
     MaintenanceStatus = apps.get_model("hub", "MaintenanceStatus")
-    MaintenanceStatus.objects.get_or_create(pk=1)
+    MaintenanceStatus.objects.using(schema_editor.connection.alias).get_or_create(pk=1)
 
 
 class Migration(migrations.Migration):
