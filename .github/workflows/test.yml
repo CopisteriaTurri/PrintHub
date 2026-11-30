@@ -1,0 +1,70 @@
+# La suite di Print Hub, eseguita da qualcuno che non sia la memoria di chi
+# committa. Ricalcato su quello di CopyaGo e MaCiFai: ogni scelta ha il suo
+# perché accanto, così non la si cambia per sbaglio.
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Un push sopra l'altro sullo stesso branch annulla la run precedente: un
+# verdetto superato non lo legge nessuno.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Un job solo: la suite dura un secondo, il costo è tutto in checkout e
+  # setup-python, che un job di lint separato pagherebbe una seconda volta.
+  # I lint stanno PRIMA della suite: se falliscono, la suite non si paga.
+  test:
+    name: Lint e suite Django
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # Niente servizio PostgreSQL: Print Hub gira su SQLite anche in produzione,
+    # e la CI prova lo stesso motore. Niente Valkey: i test usano il channel
+    # layer in memoria.
+    # SECRET_KEY esplicita e DJANGO_DEBUG assente: la CI prova le impostazioni
+    # di produzione, non il ripiego di sviluppo.
+    env:
+      SECRET_KEY: solo-per-la-ci
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      # requirements-dev.txt include requirements.txt.
+      - run: pip install -r requirements-dev.txt
+
+      - name: ruff
+        run: ruff check .
+
+      - name: black
+        run: black --check .
+
+      # Un modello cambiato senza la sua migrazione non rompe nessun test: il
+      # database di prova nasce dallo stato dei modelli. Si scoprirebbe al
+      # deploy, dove l'entrypoint fa `migrate` a ogni avvio.
+      - name: Nessuna migrazione mancante
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Controlli di Django
+        run: python manage.py check
+
+      # `--noinput` obbligatorio fuori da una sessione interattiva. Niente pipe
+      # verso `tail`: l'exit code letto sarebbe quello di tail.
+      - name: Suite
+        run: python manage.py test --noinput hub
