@@ -163,7 +163,7 @@ def offer_message(job):
 
 def profiles_for(api_key):
     qs = (
-        Profile.objects.filter(tenant=api_key.tenant)
+        Profile.objects.filter(tenant=api_key.tenant, agent__revoked_at__isnull=True)
         .select_related("agent")
         .order_by("name")
     )
@@ -337,7 +337,7 @@ def create_job(api_key, idempotency_key, upload, meta, source="client"):
         )
     profile = (
         Profile.objects.select_related("agent")
-        .filter(tenant=tenant, name=profile_name)
+        .filter(tenant=tenant, name=profile_name, agent__revoked_at__isnull=True)
         .first()
     )
     if profile is None:
@@ -401,6 +401,26 @@ def create_job(api_key, idempotency_key, upload, meta, source="client"):
     )
     try:
         with transaction.atomic():
+            # Verifica la revoca anche se è arrivata durante la validazione.
+            active = (
+                Agent.objects.select_for_update()
+                .filter(pk=job.agent_id, tenant=tenant, revoked_at__isnull=True)
+                .exists()
+            )
+            if (
+                not active
+                or not Profile.objects.filter(
+                    pk=profile.pk, tenant=tenant, agent_id=job.agent_id
+                ).exists()
+            ):
+                existing = _existing_for_key(api_key, idempotency_key, request_hash)
+                if existing:
+                    return existing, False
+                raise HubError(
+                    "unknown_profile",
+                    f"nessun agente offre il profilo «{profile_name}»",
+                    status=404,
+                )
             # Il nome del file è l'ID del lavoro, non quello originale: niente
             # dati personali nei nomi dei file sul disco.
             job.file.save(
@@ -531,13 +551,19 @@ def _clean_options(raw):
     return out
 
 
+@transaction.atomic
 def sync_profiles(agent, declared):
     """Allinea i profili dell'agente a quelli dichiarati nell'`hello` (§5.1).
 
     Restituisce i profili rifiutati. Un nome già offerto da un altro agente
-    del tenant resta a quello (`profile_conflict`); profili malformati
-    vengono rifiutati singolarmente senza bloccare gli altri.
+    del tenant resta a quello (`profile_conflict`) finché è attivo. I profili
+    malformati vengono rifiutati singolarmente senza bloccare gli altri.
     """
+    # Usa lo stato persistito e lo stesso lock di revoke_agent anche fuori da hello.
+    current = Agent.objects.select_for_update().get(pk=agent.pk)
+    if current.revoked_at is not None:
+        raise HubError("connection_replaced", "connessione non più attiva")
+
     rejected = []
     kept = set()
     if not isinstance(declared, list):
@@ -566,36 +592,34 @@ def sync_profiles(agent, declared):
             )
             continue
 
-        with transaction.atomic():
-            owner = (
-                Profile.objects.select_for_update()
-                .select_related("agent")
-                .filter(tenant=agent.tenant, name=name)
-                .first()
+        owner = (
+            Profile.objects.select_for_update(of=("self",))
+            .select_related("agent")
+            .filter(tenant_id=current.tenant_id, name=name)
+            .first()
+        )
+        if owner and owner.agent_id != current.pk and owner.agent.revoked_at is None:
+            rejected.append(
+                {
+                    "name": name,
+                    "code": "profile_conflict",
+                    "owner": owner.agent.name,
+                }
             )
-            if owner and owner.agent_id != agent.id:
-                rejected.append(
-                    {
-                        "name": name,
-                        "code": "profile_conflict",
-                        "owner": owner.agent.name,
-                    }
-                )
-                continue
-            fields = {
-                "description": str(raw.get("description") or "")[:300],
-                "printer": str(raw.get("printer") or "")[:300],
-                "accepts": accepts,
-                "options": options,
-            }
-            if owner:
-                for k, v in fields.items():
-                    setattr(owner, k, v)
-                owner.save()
-            else:
-                Profile.objects.create(
-                    tenant=agent.tenant, agent=agent, name=name, **fields
-                )
+            continue
+        fields = {
+            "agent": current,
+            "description": str(raw.get("description") or "")[:300],
+            "printer": str(raw.get("printer") or "")[:300],
+            "accepts": accepts,
+            "options": options,
+        }
+        if owner:
+            for k, v in fields.items():
+                setattr(owner, k, v)
+            owner.save()
+        else:
+            Profile.objects.create(tenant_id=current.tenant_id, name=name, **fields)
         kept.add(name)
 
     # I profili non più dichiarati spariscono: il nome torna libero per altri agenti.
@@ -636,12 +660,16 @@ def agent_revoked(agent):
     return not Agent.objects.filter(pk=agent.pk, revoked_at__isnull=True).exists()
 
 
+@transaction.atomic
 def revoke_agent(agent):
-    """Revoca il token dell'agente (se non lo è già) e ne chiude la connessione."""
-    if agent.revoked_at is None:
-        agent.revoked_at = timezone.now()
-        agent.save(update_fields=["revoked_at"])
-    transaction.on_commit(lambda: notify.agent_close(agent.id, "revoked"))
+    """Revoca il token, libera i profili e chiude la connessione dopo il commit."""
+    current = Agent.objects.select_for_update().get(pk=agent.pk)
+    if current.revoked_at is None:
+        current.revoked_at = timezone.now()
+        current.save(update_fields=["revoked_at"])
+    agent.revoked_at = current.revoked_at
+    Profile.objects.filter(agent=current).delete()
+    transaction.on_commit(lambda: notify.agent_close(current.pk, "revoked"))
 
 
 @transaction.atomic

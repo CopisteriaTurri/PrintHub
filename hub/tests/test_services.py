@@ -285,6 +285,82 @@ class PresenzaTests(ServicesTestCase):
         self.assertEqual(self.agent.channel_name, "nuovo")
 
 
+class RevokeAgentTests(ServicesTestCase):
+    def test_revoca_cancella_i_profili_dell_agente(self):
+        self.assertTrue(Profile.objects.filter(agent=self.agent).exists())
+        services.revoke_agent(self.agent)
+        self.agent.refresh_from_db()
+        self.assertIsNotNone(self.agent.revoked_at)
+        self.assertFalse(Profile.objects.filter(agent=self.agent).exists())
+
+    def test_revoca_ripetuta_con_istanza_non_aggiornata_preserva_il_timestamp(self):
+        stale = Agent.objects.get(pk=self.agent.pk)
+        services.revoke_agent(self.agent)
+        first_revocation = self.agent.revoked_at
+        services.revoke_agent(stale)
+        self.agent.refresh_from_db()
+        self.assertEqual(self.agent.revoked_at, first_revocation)
+        self.assertEqual(stale.revoked_at, first_revocation)
+
+    def test_agente_revocato_non_puo_piu_sincronizzare_i_profili(self):
+        stale = Agent.objects.get(pk=self.agent.pk)
+        services.revoke_agent(self.agent)
+        with self.assertRaisesMessage(services.HubError, "connessione non più attiva"):
+            services.sync_profiles(stale, PROFILES)
+        self.assertFalse(Profile.objects.filter(agent=self.agent).exists())
+
+    def test_revoca_durante_la_validazione_impedisce_il_salvataggio(self):
+        resolve_options = services.resolve_options
+
+        def resolve_after_revocation(*args):
+            services.revoke_agent(self.agent)
+            return resolve_options(*args)
+
+        with mock.patch("hub.services.resolve_options", resolve_after_revocation):
+            with self.assertRaises(services.HubError) as ctx:
+                self.job()
+        self.assertEqual(ctx.exception.code, "unknown_profile")
+        self.assertFalse(Job.objects.exists())
+
+    def test_riabilitazione_durante_la_validazione_non_ripristina_il_profilo(self):
+        resolve_options = services.resolve_options
+
+        def resolve_after_reactivation(*args):
+            services.revoke_agent(self.agent)
+            Agent.objects.filter(pk=self.agent.pk).update(revoked_at=None)
+            return resolve_options(*args)
+
+        with mock.patch("hub.services.resolve_options", resolve_after_reactivation):
+            with self.assertRaises(services.HubError) as ctx:
+                self.job()
+        self.assertEqual(ctx.exception.code, "unknown_profile")
+        self.assertFalse(Job.objects.exists())
+
+    def test_riabilitazione_agente_permette_ridichiarazione_profili(self):
+        services.revoke_agent(self.agent)
+        self.assertFalse(Profile.objects.filter(agent=self.agent).exists())
+        # Riabilita l'agente
+        Agent.objects.filter(pk=self.agent.pk).update(revoked_at=None)
+        self.agent.refresh_from_db()
+        self.assertIsNone(self.agent.revoked_at)
+        # Ora può ridichiarare i profili
+        rejected = services.sync_profiles(self.agent, PROFILES[:1])
+        self.assertEqual(rejected, [])
+        self.assertTrue(
+            Profile.objects.filter(agent=self.agent, name="fattura").exists()
+        )
+
+    def test_profili_da_revoche_precedenti_liberati(self):
+        old, _ = Agent.create(self.w["tenant"], "pc-vecchio")
+        services.sync_profiles(old, [{"name": "old-profile"}])
+        Agent.objects.filter(pk=old.pk).update(revoked_at=timezone.now())
+        other, _ = Agent.create(self.w["tenant"], "pc-nuovo")
+        rejected = services.sync_profiles(other, [{"name": "old-profile"}])
+        self.assertEqual(rejected, [])
+        profile = Profile.objects.get(name="old-profile")
+        self.assertEqual(profile.agent, other)
+
+
 class LavoriBloccatiTests(ServicesTestCase):
     def test_riscontro_duplicato_e_messaggio_invalido(self):
         job = self.job()
