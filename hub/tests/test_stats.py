@@ -1,6 +1,7 @@
 """Statistiche della home dell'admin."""
 
 from datetime import timedelta
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
@@ -20,6 +21,10 @@ class StatsTests(TempMediaMixin, TestCase):
     def setUp(self):
         self.w = make_world()
         self.n = 0
+        # Mezzogiorno locale: nessun lavoro cambia giorno vicino alla mezzanotte.
+        self.now = timezone.localtime().replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
 
     def lavoro(self, state=Job.State.QUEUED, days_ago=0, **extra):
         self.n += 1
@@ -31,7 +36,7 @@ class StatsTests(TempMediaMixin, TestCase):
         )
         Job.objects.filter(pk=job.pk).update(
             state=state,
-            created_at=timezone.now() - timedelta(days=days_ago, minutes=1),
+            created_at=self.now - timedelta(days=days_ago, minutes=1),
             **extra,
         )
         return job
@@ -46,7 +51,7 @@ class StatsTests(TempMediaMixin, TestCase):
             self.lavoro(Job.State.COMPLETED)
         self.lavoro(Job.State.FAILED)
         self.lavoro(Job.State.CANCELED)
-        risultato = stats.job_stats(7)
+        risultato = stats.job_stats(7, self.now)
         self.assertEqual(risultato["total"], 5)
         self.assertEqual(risultato["completed"], 3)
         self.assertEqual(risultato["failed"], 1)
@@ -56,30 +61,44 @@ class StatsTests(TempMediaMixin, TestCase):
     def test_periodo_esclude_lavori_piu_vecchi(self):
         self.lavoro(Job.State.COMPLETED, days_ago=2)
         self.lavoro(Job.State.COMPLETED, days_ago=20)
-        self.assertEqual(stats.job_stats(7)["total"], 1)
-        self.assertEqual(stats.job_stats(30)["total"], 2)
+        self.assertEqual(stats.job_stats(7, self.now)["total"], 1)
+        self.assertEqual(stats.job_stats(30, self.now)["total"], 2)
 
     def test_serie_giornaliera_continua_con_giorni_a_zero(self):
         self.lavoro(days_ago=0)
-        serie = stats.job_stats(7)["series"]
+        serie = stats.job_stats(7, self.now)["series"]
         self.assertEqual(len(serie), 7)
         self.assertEqual(sum(p["count"] for p in serie), 1)
         self.assertEqual(serie[-1]["height"], 100)
         self.assertEqual(serie[0]["height"], 0)
 
+    def test_alternativa_testuale_del_grafico_con_i_conteggi(self):
+        w = make_world("grafico")
+        Job.objects.all().delete()
+        self.lavoro(days_ago=0)
+        self.lavoro(days_ago=0)
+        serie = stats.job_stats(7, self.now)["series"]
+        self.assertEqual(serie[-1]["count"], 2)
+        user = get_user_model().objects.create_superuser("a2", "a2@e.invalid", "pw")
+        self.client.force_login(user)
+        with override_settings(STORAGES=STORAGE_SENZA_MANIFEST):
+            with mock.patch("django.utils.timezone.now", return_value=self.now):
+                html = self.client.get(reverse("admin:index")).content.decode()
+        self.assertIn("hub-visually-hidden", html)
+        self.assertIn(f"<td>{self.now:%d/%m/%Y}</td><td>2</td>", html)
+        self.assertIn(w["agent"].name, html)
+
     def test_senza_lavori_niente_tasso_e_serie_vuota(self):
-        risultato = stats.job_stats(7)
+        risultato = stats.job_stats(7, self.now)
         self.assertEqual(risultato["total"], 0)
         self.assertIsNone(risultato["success_rate"])
         self.assertTrue(all(p["height"] == 0 for p in risultato["series"]))
 
     def test_in_coda_e_bloccati(self):
         self.lavoro(Job.State.QUEUED)
-        self.lavoro(
-            Job.State.SPOOLED, agent_seen_at=timezone.now() - timedelta(hours=1)
-        )
-        self.lavoro(Job.State.SPOOLED, agent_seen_at=timezone.now())
-        self.assertEqual(stats.attention_stats(), {"queued": 1, "stalled": 1})
+        self.lavoro(Job.State.SPOOLED, agent_seen_at=self.now - timedelta(hours=1))
+        self.lavoro(Job.State.SPOOLED, agent_seen_at=self.now)
+        self.assertEqual(stats.attention_stats(self.now), {"queued": 1, "stalled": 1})
 
     def test_agenti_online_senza_revocati(self):
         agent = self.w["agent"]
@@ -97,7 +116,7 @@ class StatsTests(TempMediaMixin, TestCase):
             self.lavoro(Job.State.COMPLETED, days_ago=i % 5)
         Agent.create(altro["tenant"], "pc-extra")
         with self.assertNumQueries(3):
-            stats.dashboard_stats("30")
+            stats.dashboard_stats("30", self.now)
 
 
 @override_settings(STORAGES=STORAGE_SENZA_MANIFEST)

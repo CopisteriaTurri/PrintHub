@@ -22,8 +22,9 @@
   .hub-states table { width: 100%; }
   .hub-states td:last-child, .hub-states th:last-child { text-align: right; }
   .hub-empty { color: var(--body-quiet-color); padding: 12px 0; }
-  .hub-online { color: var(--message-success-bg, #2a7d3b); }
+  .hub-online { color: var(--body-fg); font-weight: 600; }
   .hub-offline { color: var(--body-quiet-color); }
+  .hub-visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
   @media (max-width: 767px) { .hub-cards { grid-template-columns: repeat(2, 1fr); } }
 </style>
 {% endblock %}
@@ -52,6 +53,11 @@
   <div class="hub-chart" role="img" aria-label="Lavori creati al giorno negli ultimi {{ stats.jobs.days }} giorni">
     {% for point in stats.jobs.series %}<div class="hub-bar{% if not point.count %} hub-zero{% endif %}" style="height: {{ point.height }}%" title="{{ point.day|date:'d/m' }}: {{ point.count }}"></div>{% endfor %}
   </div>
+  <table class="hub-visually-hidden">
+    <caption>Lavori creati al giorno negli ultimi {{ stats.jobs.days }} giorni</caption>
+    <thead><tr><th scope="col">Giorno</th><th scope="col">Lavori</th></tr></thead>
+    <tbody>{% for point in stats.jobs.series %}<tr><td>{{ point.day|date:"d/m/Y" }}</td><td>{{ point.count }}</td></tr>{% endfor %}</tbody>
+  </table>
   <div class="hub-chart-axis"><span>{{ stats.jobs.series.0.day|date:"d/m" }}</span><span>oggi</span></div>
 
   <div class="hub-states">
@@ -70,7 +76,7 @@
   <div style="overflow-x: auto">
   <table>
     <thead><tr><th scope="col">Tenant</th><th scope="col">Agente</th><th scope="col">Stato</th><th scope="col">Ultimo contatto</th></tr></thead>
-    <tbody>{% for agent in stats.agent_stats.agents %}<tr><td>{{ agent.tenant }}</td><td>{{ agent.name }}</td><td>{% if agent.online %}<span class="hub-online">online</span>{% else %}<span class="hub-offline">offline</span>{% endif %}</td><td>{% if agent.last_seen_at %}{{ agent.last_seen_at|timesince }} fa{% else %}mai{% endif %}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for agent in stats.agent_stats.agents %}<tr><td>{{ agent.tenant }}</td><td>{{ agent.name }}</td><td>{% if agent.online %}<span class="hub-online"><span aria-hidden="true">&#9679;</span> online</span>{% else %}<span class="hub-offline"><span aria-hidden="true">&#9675;</span> offline</span>{% endif %}</td><td>{% if agent.last_seen_at %}{{ agent.last_seen_at|timesince }} fa{% else %}mai{% endif %}</td></tr>{% endfor %}</tbody>
   </table>
   </div>
   {% else %}
