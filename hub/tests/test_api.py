@@ -8,7 +8,8 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.utils import timezone
 
-from hub.models import ApiKey, Job
+from hub import services
+from hub.models import Agent, ApiKey, Job
 
 from .helpers import PDF, PNG, TempMediaMixin, make_world
 
@@ -126,6 +127,29 @@ class CreateJobTests(ApiTestCase):
         self.assertEqual(second.status_code, 200)
         self.assertEqual(first.json()["id"], second.json()["id"])
         self.assertEqual(Job.objects.count(), 1)
+
+    def test_revoca_preserva_idempotenza_e_permette_il_sostituto(self):
+        meta = {"profile": "fattura"}
+        first = self.post_job(meta)
+        self.assertEqual(first.status_code, 201)
+        services.revoke_agent(self.w["agent"])
+        retry = self.post_job(meta)
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(retry.json()["id"], first.json()["id"])
+        self.assertEqual(retry.json()["agent"], "pc-banco")
+        self.assertError(self.post_job(meta, key="nuovo"), 404, "unknown_profile")
+
+        replacement, _ = Agent.create(self.w["tenant"], "pc-foto")
+        services.sync_profiles(replacement, [{"name": "fattura"}])
+        response = self.post_job(meta, key="nuovo")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["agent"], "pc-foto")
+
+    def test_profilo_di_una_revoca_precedente_non_visibile_ne_utilizzabile(self):
+        Agent.objects.filter(pk=self.w["agent"].pk).update(revoked_at=timezone.now())
+        response = self.client.get("/api/v1/profiles", **self.auth)
+        self.assertEqual(response.json()["profiles"], [])
+        self.assertError(self.post_job({"profile": "fattura"}), 404, "unknown_profile")
 
     def test_stessa_chiave_contenuto_diverso(self):
         self.post_job({"profile": "fattura"})

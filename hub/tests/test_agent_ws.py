@@ -12,7 +12,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TransactionTestCase, override_settings
 
 from hub import notify, services
-from hub.models import Agent, Job
+from hub.models import Agent, Job, Profile
 from printhub.asgi import application
 
 from .helpers import PDF, PROFILES, TempMediaMixin, make_world
@@ -169,6 +169,18 @@ class AgentSocketTests(TempMediaMixin, TransactionTestCase):
         self.assertEqual(await ws.receive_json_from(), {"type": "pong"})
         await ws.disconnect()
 
+    async def test_nuovo_agente_puo_prendere_profilo_dopo_revoca(self):
+        await sync_to_async(services.revoke_agent)(self.w["agent"])
+        replacement, token = await sync_to_async(Agent.create)(
+            self.w["tenant"], "pc-foto"
+        )
+        hello = {**HELLO, "profiles": [{"name": "fattura"}]}
+        ws, welcome = await self.open(token, hello)
+        self.assertNotIn("rejected_profiles", welcome)
+        await ws.disconnect()
+        profile = await sync_to_async(Profile.objects.get)(name="fattura")
+        self.assertEqual(profile.agent_id, replacement.id)
+
 
 @override_settings(PRINTHUB_RESYNC_INTERVAL=0.05, PRINTHUB_REOFFER_AFTER=0)
 class ResyncTests(TempMediaMixin, TransactionTestCase):
@@ -218,11 +230,11 @@ class ResyncTests(TempMediaMixin, TransactionTestCase):
 
         @sync_to_async
         def revoke_without_notify():
-            with mock.patch("hub.notify.agent_close"):
-                services.revoke_agent(self.w["agent"])
             upload = SimpleUploadedFile("f.pdf", PDF)
             with mock.patch("hub.notify.job_created"):
                 services.create_job(self.w["key"], "k1", upload, {"profile": "fattura"})
+            with mock.patch("hub.notify.agent_close"):
+                services.revoke_agent(self.w["agent"])
 
         await revoke_without_notify()
         output = await ws.receive_output(timeout=2)

@@ -149,9 +149,11 @@ non è passato.
    chiude con 4400. `services.hello` controlla la versione del protocollo e che
    questa sia ancora la connessione registrata (`connection_replaced`), poi:
    - `sync_profiles`: allinea i profili. Il nome è unico nel tenant: **il primo
-     agente che lo dichiara lo tiene**, gli altri ricevono `profile_conflict`.
-     Un profilo malformato viene rifiutato da solo, senza bloccare gli altri; i
-     profili non più dichiarati vengono cancellati e il nome torna libero.
+     agente che lo dichiara lo tiene**, gli altri ricevono `profile_conflict`
+     (a meno che il proprietario attuale non sia revocato, in tal caso il profilo
+     viene ceduto al nuovo agente). Un profilo malformato viene rifiutato da solo,
+     senza bloccare gli altri; i profili non più dichiarati vengono cancellati e
+     il nome torna libero.
    - `reconcile_in_flight`: applica gli stati dei lavori che l'agente aveva in
      corso prima di disconnettersi.
    - `welcome` + tutte le offerte in sospeso, poi parte `resync_loop`.
@@ -172,12 +174,22 @@ Tutte le strade (azione admin «Revoca», campo `revoked_at` modificato nella
 scheda, eventuale codice futuro) passano da `services.revoke_agent`: salva
 `revoked_at` e in `on_commit` manda `hub.close` → chiusura 4401. In più:
 
+- La revoca elimina i profili dell'agente nella stessa transazione che salva
+  `revoked_at`. I lavori già assegnati conservano agente, profilo e scadenza.
+  Una richiesta idempotente continua a restituire il lavoro esistente.
+- I profili rimasti da revoche precedenti sono esclusi da `GET /api/v1/profiles`
+  e la creazione di un nuovo lavoro restituisce `unknown_profile`. Un agente
+  attivo dello stesso tenant può acquisire uno di questi profili al suo `hello`.
 - `resync_loop` rilegge la revoca dal DB a ogni giro, nel caso la notifica vada
   persa (l'oggetto `self.agent` è quello caricato alla connessione e non la vede).
 - `update_job`, `pending_offers`, `reject_job` e `agent_seen` ignorano un
   agente revocato: tra la revoca e la chiusura effettiva non cambia niente.
 - `close_once`: notifica e controllo periodico possono arrivare in qualunque
   ordine, la chiusura parte una volta sola.
+- Un agente riabilitato ridichiara i profili al prossimo `hello`.
+- Revoca, sincronizzazione dei profili e salvataggio di un nuovo lavoro
+  acquisiscono lo stesso lock sulla riga dell'agente. Il salvataggio verifica
+  di nuovo la revoca e la disponibilità del profilo prima di scrivere il file.
 
 ## 6. Operatività e manutenzione
 
