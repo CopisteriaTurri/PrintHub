@@ -1,0 +1,83 @@
+{% extends "admin/index.html" %}
+
+{% block extrastyle %}
+{{ block.super }}
+<style>
+  .hub-stats { margin-bottom: 24px; }
+  .hub-stats h2 { margin: 0 0 8px; }
+  .hub-stats-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .hub-period { display: flex; gap: 6px; }
+  .hub-period a { padding: 4px 10px; border: 1px solid var(--border-color); border-radius: 4px; color: var(--body-fg); text-decoration: none; }
+  .hub-period a[aria-current="true"] { background: var(--primary); border-color: var(--primary); color: var(--button-fg, #fff); }
+  .hub-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 12px 0; }
+  .hub-card { background: var(--darkened-bg); border: 1px solid var(--hairline-color); border-radius: 6px; padding: 12px; }
+  .hub-card .hub-value { display: block; font-size: 1.8rem; font-weight: 600; line-height: 1.2; color: var(--body-fg); }
+  .hub-card .hub-label { color: var(--body-quiet-color); font-size: .8125rem; }
+  .hub-card.hub-warn .hub-value { color: var(--error-fg, #ba2121); }
+  .hub-chart { display: flex; align-items: flex-end; gap: 2px; height: 120px; padding: 8px 0 0; border-bottom: 1px solid var(--border-color); }
+  .hub-bar { flex: 1 1 0; min-width: 2px; background: var(--primary); border-radius: 2px 2px 0 0; min-height: 1px; opacity: .85; }
+  .hub-bar.hub-zero { background: var(--hairline-color); opacity: 1; }
+  .hub-chart-axis { display: flex; justify-content: space-between; color: var(--body-quiet-color); font-size: .75rem; margin-top: 4px; }
+  .hub-states { margin: 12px 0; }
+  .hub-states table { width: 100%; }
+  .hub-states td:last-child, .hub-states th:last-child { text-align: right; }
+  .hub-empty { color: var(--body-quiet-color); padding: 12px 0; }
+  .hub-online { color: var(--message-success-bg, #2a7d3b); }
+  .hub-offline { color: var(--body-quiet-color); }
+  @media (max-width: 767px) { .hub-cards { grid-template-columns: repeat(2, 1fr); } }
+</style>
+{% endblock %}
+
+{% block content %}
+{% if stats %}
+<section class="hub-stats" aria-label="Statistiche operative">
+  <div class="hub-stats-head">
+    <h2>Panoramica</h2>
+    <nav class="hub-period" aria-label="Periodo">
+      {% for p in stats.periods %}<a href="?periodo={{ p }}"{% if p == stats.jobs.days %} aria-current="true"{% endif %}>Ultimi {{ p }} giorni</a>{% endfor %}
+    </nav>
+  </div>
+
+  <div class="hub-cards">
+    <div class="hub-card"><span class="hub-value">{{ stats.jobs.total }}</span><span class="hub-label">lavori negli ultimi {{ stats.jobs.days }} giorni (dal {{ stats.jobs.start|date:"d/m/Y" }})</span></div>
+    <div class="hub-card"><span class="hub-value">{% if stats.jobs.success_rate is None %}—{% else %}{{ stats.jobs.success_rate }}%{% endif %}</span><span class="hub-label">stampati sul totale dei conclusi (annullati esclusi)</span></div>
+    <div class="hub-card{% if stats.jobs.failed %} hub-warn{% endif %}"><span class="hub-value">{{ stats.jobs.failed }}</span><span class="hub-label">falliti nel periodo</span></div>
+    <div class="hub-card"><span class="hub-value">{{ stats.agent_stats.online }} / {{ stats.agent_stats.total }}</span><span class="hub-label">agenti online</span></div>
+    <div class="hub-card"><span class="hub-value">{{ stats.attention.queued }}</span><span class="hub-label">in coda adesso</span></div>
+    <div class="hub-card{% if stats.attention.stalled %} hub-warn{% endif %}"><span class="hub-value">{{ stats.attention.stalled }}</span><span class="hub-label">potenzialmente bloccati adesso</span></div>
+  </div>
+
+  <h3>Lavori al giorno</h3>
+  {% if stats.jobs.total %}
+  <div class="hub-chart" role="img" aria-label="Lavori creati al giorno negli ultimi {{ stats.jobs.days }} giorni">
+    {% for point in stats.jobs.series %}<div class="hub-bar{% if not point.count %} hub-zero{% endif %}" style="height: {{ point.height }}%" title="{{ point.day|date:'d/m' }}: {{ point.count }}"></div>{% endfor %}
+  </div>
+  <div class="hub-chart-axis"><span>{{ stats.jobs.series.0.day|date:"d/m" }}</span><span>oggi</span></div>
+
+  <div class="hub-states">
+    <table>
+      <caption>Lavori del periodo per stato</caption>
+      <thead><tr><th scope="col">Stato</th><th scope="col">Lavori</th></tr></thead>
+      <tbody>{% for state, label, n in stats.jobs.by_state %}{% if n %}<tr><td>{{ label|capfirst }}</td><td>{{ n }}</td></tr>{% endif %}{% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="hub-empty">Nessun lavoro negli ultimi {{ stats.jobs.days }} giorni.</p>
+  {% endif %}
+
+  <h3>Agenti</h3>
+  {% if stats.agent_stats.agents %}
+  <div style="overflow-x: auto">
+  <table>
+    <thead><tr><th scope="col">Tenant</th><th scope="col">Agente</th><th scope="col">Stato</th><th scope="col">Ultimo contatto</th></tr></thead>
+    <tbody>{% for agent in stats.agent_stats.agents %}<tr><td>{{ agent.tenant }}</td><td>{{ agent.name }}</td><td>{% if agent.online %}<span class="hub-online">online</span>{% else %}<span class="hub-offline">offline</span>{% endif %}</td><td>{% if agent.last_seen_at %}{{ agent.last_seen_at|timesince }} fa{% else %}mai{% endif %}</td></tr>{% endfor %}</tbody>
+  </table>
+  </div>
+  {% else %}
+  <p class="hub-empty">Nessun agente registrato.</p>
+  {% endif %}
+  {% if user.is_superuser %}<p><a href="{% url 'operations' %}">Apri la dashboard operativa</a></p>{% endif %}
+</section>
+{% endif %}
+{{ block.super }}
+{% endblock %}

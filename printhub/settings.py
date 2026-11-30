@@ -66,7 +66,8 @@ SILENCED_SYSTEM_CHECKS = ["security.W004", "security.W008"]
 INSTALLED_APPS = [
     # prima dell'admin, così i suoi template (logo e favicon) hanno la precedenza
     "hub",
-    "django.contrib.admin",
+    # l'admin di Django, con il sito che aggiunge le statistiche alla home
+    "hub.admin_app.HubAdminConfig",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",

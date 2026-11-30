@@ -208,6 +208,12 @@ scheda, eventuale codice futuro) passano da `services.revoke_agent`: salva
   API key originale, `source="admin"` e come `Idempotency-Key` il nonce di un
   token firmato mostrato nella pagina di conferma: un doppio clic non crea due
   ristampe.
+- **Home dell'admin** (`/admin/`): `hub.sites.HubAdminSite` (attivo via
+  `hub.admin_app.HubAdminConfig` in `INSTALLED_APPS`) aggiunge le statistiche di
+  `hub/stats.py`: lavori per stato e per giorno su 7 o 30 giorni (`?periodo=`),
+  in coda e bloccati adesso, agenti online. Sono aggregazioni con un numero
+  fisso di query (3), globali come la lista lavori dell'admin, e si vedono solo
+  con il permesso `hub.view_job`.
 - Credenziali e tenant si creano solo da riga di comando (`create_tenant`,
   `create_api_key`, `create_agent`): il valore in chiaro si vede una volta sola.
   L'admin non permette di aggiungerli.
