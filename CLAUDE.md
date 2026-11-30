@@ -11,6 +11,8 @@ Progetto Django 5.2 (Python 3.13) con Channels (canali in memoria, Valkey opzion
 .venv/bin/coverage run manage.py test --noinput hub && .venv/bin/coverage report
 ```
 
+La CI (`.github/workflows/test.yml`) ripete ruff, `black --check`, `makemigrations --check`, `check` e la suite su ogni PR e su `main`.
+
 `DJANGO_DEBUG=1` per lanciare il server in locale (senza serve `SECRET_KEY`).
 
 ## Struttura
