@@ -25,6 +25,7 @@
   .hub-online { color: var(--body-fg); font-weight: 600; }
   .hub-offline { color: var(--body-quiet-color); }
   .hub-visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+  .hub-agents th, .hub-agents td { white-space: nowrap; }
   @media (max-width: 767px) { .hub-cards { grid-template-columns: repeat(2, 1fr); } }
 </style>
 {% endblock %}
@@ -34,20 +35,23 @@
 <section class="hub-stats" aria-label="Statistiche operative">
   <div class="hub-stats-head">
     <h2>Panoramica</h2>
-    <nav class="hub-period" aria-label="Periodo">
+    {% if stats.jobs %}<nav class="hub-period" aria-label="Periodo">
       {% for p in stats.periods %}<a href="?periodo={{ p }}"{% if p == stats.jobs.days %} aria-current="true"{% endif %}>Ultimi {{ p }} giorni</a>{% endfor %}
-    </nav>
+    </nav>{% endif %}
   </div>
 
   <div class="hub-cards">
+    {% if stats.jobs %}
     <div class="hub-card"><span class="hub-value">{{ stats.jobs.total }}</span><span class="hub-label">lavori negli ultimi {{ stats.jobs.days }} giorni (dal {{ stats.jobs.start|date:"d/m/Y" }})</span></div>
     <div class="hub-card"><span class="hub-value">{% if stats.jobs.success_rate is None %}—{% else %}{{ stats.jobs.success_rate }}%{% endif %}</span><span class="hub-label">stampati sul totale dei conclusi (annullati esclusi)</span></div>
     <div class="hub-card{% if stats.jobs.failed %} hub-warn{% endif %}"><span class="hub-value">{{ stats.jobs.failed }}</span><span class="hub-label">falliti nel periodo</span></div>
-    <div class="hub-card"><span class="hub-value">{{ stats.agent_stats.online }} / {{ stats.agent_stats.total }}</span><span class="hub-label">agenti online</span></div>
     <div class="hub-card"><span class="hub-value">{{ stats.attention.queued }}</span><span class="hub-label">in coda adesso</span></div>
     <div class="hub-card{% if stats.attention.stalled %} hub-warn{% endif %}"><span class="hub-value">{{ stats.attention.stalled }}</span><span class="hub-label">potenzialmente bloccati adesso</span></div>
+    {% endif %}
+    {% if stats.agent_stats %}<div class="hub-card"><span class="hub-value">{{ stats.agent_stats.online }} / {{ stats.agent_stats.total }}</span><span class="hub-label">agenti online</span></div>{% endif %}
   </div>
 
+  {% if stats.jobs %}
   <h3>Lavori al giorno</h3>
   {% if stats.jobs.total %}
   <div class="hub-chart" role="img" aria-label="Lavori creati al giorno negli ultimi {{ stats.jobs.days }} giorni">
@@ -70,17 +74,20 @@
   {% else %}
   <p class="hub-empty">Nessun lavoro negli ultimi {{ stats.jobs.days }} giorni.</p>
   {% endif %}
+  {% endif %}
 
+  {% if stats.agent_stats %}
   <h3>Agenti</h3>
   {% if stats.agent_stats.agents %}
   <div style="overflow-x: auto">
-  <table>
+  <table class="hub-agents">
     <thead><tr><th scope="col">Tenant</th><th scope="col">Agente</th><th scope="col">Stato</th><th scope="col">Ultimo contatto</th></tr></thead>
     <tbody>{% for agent in stats.agent_stats.agents %}<tr><td>{{ agent.tenant }}</td><td>{{ agent.name }}</td><td>{% if agent.online %}<span class="hub-online"><span aria-hidden="true">&#9679;</span> online</span>{% else %}<span class="hub-offline"><span aria-hidden="true">&#9675;</span> offline</span>{% endif %}</td><td>{% if agent.last_seen_at %}{{ agent.last_seen_at|timesince }} fa{% else %}mai{% endif %}</td></tr>{% endfor %}</tbody>
   </table>
   </div>
   {% else %}
   <p class="hub-empty">Nessun agente registrato.</p>
+  {% endif %}
   {% endif %}
   {% if user.is_superuser %}<p><a href="{% url 'operations' %}">Apri la dashboard operativa</a></p>{% endif %}
 </section>

@@ -141,13 +141,46 @@ class HomeAdminTests(TestCase):
         self.assertContains(response, w["agent"].name)
         self.assertContains(response, "Ultimi 30 giorni")
 
-    def test_staff_senza_permesso_sui_lavori_non_vede_le_statistiche(self):
-        Tenant.objects.create(slug="x", name="X")
+    def staff_con(self, *codenames):
         staff = get_user_model().objects.create_user(
             "staff", password="pw", is_staff=True
         )
+        staff.user_permissions.add(*Permission.objects.filter(codename__in=codenames))
         self.client.force_login(staff)
-        self.assertNotIn("stats", self.client.get(self.url).context)
-        staff.user_permissions.add(Permission.objects.get(codename="view_job"))
-        self.client.force_login(get_user_model().objects.get(pk=staff.pk))
-        self.assertIn("stats", self.client.get(self.url).context)
+
+    def test_staff_senza_permessi_non_vede_le_statistiche(self):
+        Tenant.objects.create(slug="x", name="X")
+        self.staff_con()
+        response = self.client.get(self.url)
+        self.assertNotIn("stats", response.context)
+        self.assertNotContains(response, "Panoramica")
+
+    def test_staff_con_solo_view_job_non_vede_gli_agenti(self):
+        w = make_world()
+        self.staff_con("view_job")
+        with self.assertNumQueries(2):
+            stats.dashboard_stats(jobs=True, agents=False)
+        response = self.client.get(self.url)
+        self.assertIsNotNone(response.context["stats"]["jobs"])
+        self.assertIsNone(response.context["stats"]["agent_stats"])
+        self.assertContains(response, "lavori negli ultimi")
+        self.assertNotContains(response, "agenti online")
+        self.assertNotContains(response, "<h3>Agenti</h3>")
+        self.assertNotContains(response, w["agent"].name)
+
+    def test_staff_con_view_agent_vede_gli_agenti_ma_non_i_lavori(self):
+        w = make_world()
+        self.staff_con("view_agent")
+        response = self.client.get(self.url)
+        self.assertIsNone(response.context["stats"]["jobs"])
+        self.assertContains(response, "agenti online")
+        self.assertContains(response, "<h3>Agenti</h3>")
+        self.assertContains(response, w["agent"].name)
+        self.assertNotContains(response, "lavori negli ultimi")
+
+    def test_staff_con_entrambi_i_permessi_vede_tutto(self):
+        make_world()
+        self.staff_con("view_job", "view_agent")
+        response = self.client.get(self.url)
+        self.assertContains(response, "lavori negli ultimi")
+        self.assertContains(response, "agenti online")

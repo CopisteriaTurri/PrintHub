@@ -212,8 +212,11 @@ scheda, eventuale codice futuro) passano da `services.revoke_agent`: salva
   `hub.admin_app.HubAdminConfig` in `INSTALLED_APPS`) aggiunge le statistiche di
   `hub/stats.py`: lavori per stato e per giorno su 7 o 30 giorni (`?periodo=`),
   in coda e bloccati adesso, agenti online. Sono aggregazioni con un numero
-  fisso di query (3), globali come la lista lavori dell'admin, e si vedono solo
-  con il permesso `hub.view_job`.
+  fisso di query (3), globali come le liste dell'admin. Ogni parte segue il
+  permesso della sua lista: le statistiche dei lavori richiedono `hub.view_job`,
+  la card e la tabella degli agenti `hub.view_agent`; ciò che l'utente non può
+  vedere non viene nemmeno calcolato, e senza nessuno dei due permessi la
+  sezione non compare.
 - Credenziali e tenant si creano solo da riga di comando (`create_tenant`,
   `create_api_key`, `create_agent`): il valore in chiaro si vede una volta sola.
   L'admin non permette di aggiungerli.

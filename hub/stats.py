@@ -106,11 +106,12 @@ def agent_stats():
     }
 
 
-def dashboard_stats(period=None, now=None):
+def dashboard_stats(period=None, now=None, jobs=True, agents=True):
+    """Statistiche della home; le parti non richieste non fanno query."""
     days = parse_period(period)
     return {
-        "jobs": job_stats(days, now),
-        "attention": attention_stats(now),
-        "agent_stats": agent_stats(),
+        "jobs": job_stats(days, now) if jobs else None,
+        "attention": attention_stats(now) if jobs else None,
+        "agent_stats": agent_stats() if agents else None,
         "periods": PERIODS,
     }
