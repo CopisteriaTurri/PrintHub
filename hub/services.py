@@ -25,6 +25,7 @@ from .models import (
     Job,
     JobEvent,
     Profile,
+    ProfileGroup,
     WebhookDelivery,
     WebhookDestination,
 )
@@ -114,7 +115,8 @@ def job_to_dict(job):
         "id": job.id,
         "state": job.state,
         "profile": job.profile_name,
-        "agent": job.agent.name,
+        # Vuoto per un lavoro di gruppo non ancora assegnato a un membro.
+        "agent": job.agent.name if job.agent_id else None,
         "printer": job.printer,
         "options": job.options,
         "copies": job.copies,
@@ -144,7 +146,8 @@ def offer_message(job):
     return {
         "type": "job.offer",
         "job_id": job.id,
-        "profile": job.profile_name,
+        # L'agente conosce il proprio profilo, non il gruppo.
+        "profile": job.assigned_profile or job.profile_name,
         "options": job.options,
         "copies": job.copies,
         "title": job.title,
@@ -168,6 +171,146 @@ def profiles_for(api_key):
         .order_by("name")
     )
     return [p for p in qs if api_key.can_use(p.name)]
+
+
+def client_profiles(api_key):
+    """`GET /profiles` (§3.1): profili e gruppi, che per il client sono profili."""
+    items = [profile_to_dict(p) for p in profiles_for(api_key)]
+    for group in ProfileGroup.objects.filter(tenant=api_key.tenant):
+        if api_key.can_use(group.name):
+            items.append(group_to_dict(group))
+    return sorted(items, key=lambda item: item["name"])
+
+
+# --- Gruppi di profili ------------------------------------------------------
+
+
+def options_signature(options):
+    """Le opzioni ridotte a quello che conta per validare un lavoro: nomi,
+    valori ammessi e default. Le etichette possono cambiare da un membro all'altro."""
+    return {
+        name: {
+            "default": spec.get("default"),
+            "values": sorted(v["value"] for v in spec.get("values", [])),
+        }
+        for name, spec in (options or {}).items()
+    }
+
+
+def member_compatible(group, profile):
+    return options_signature(profile.options) == options_signature(group.options)
+
+
+def group_member_profiles(group):
+    """I profili dei membri che esistono e hanno un agente attivo."""
+    return list(
+        Profile.objects.filter(
+            tenant_id=group.tenant_id,
+            name__in=group.members,
+            agent__revoked_at__isnull=True,
+        )
+        .select_related("agent")
+        .order_by("name")
+    )
+
+
+def group_accepts(group, members=None):
+    """Tipi di file accettati da tutti i membri compatibili."""
+    members = group_member_profiles(group) if members is None else members
+    compatible = [p for p in members if member_compatible(group, p)]
+    if not compatible:
+        return []
+    return [m for m in SUPPORTED_MEDIA if all(m in p.accepts for p in compatible)]
+
+
+def group_to_dict(group):
+    members = group_member_profiles(group)
+    return {
+        "name": group.name,
+        "agent": None,
+        "description": group.description,
+        "accepts": group_accepts(group, members),
+        # Online se almeno un membro può ricevere lavori in questo momento.
+        "online": any(p.agent.online and member_compatible(group, p) for p in members),
+        "options": group.options,
+        "members": [{"name": p.name, "online": p.agent.online} for p in members],
+    }
+
+
+def group_members_status(group):
+    """Per l'admin: ogni membro con il motivo per cui è fuori dalla distribuzione."""
+    profiles = {
+        p.name: p
+        for p in Profile.objects.filter(
+            tenant_id=group.tenant_id, name__in=group.members
+        ).select_related("agent")
+    }
+    out = []
+    for name in group.members:
+        p = profiles.get(name)
+        if p is None or p.agent.revoked_at is not None:
+            status = "missing"
+        elif not member_compatible(group, p):
+            status = "incompatible"
+        else:
+            status = "ok"
+        out.append(
+            {
+                "name": name,
+                "agent": p.agent.name if p else None,
+                "online": bool(p and p.agent.online),
+                "status": status,
+            }
+        )
+    return out
+
+
+def validate_group(tenant, name, members, group_pk=None):
+    """Controlla un gruppo prima del salvataggio nell'admin e restituisce le
+    opzioni comuni ai membri. Solleva HubError("invalid_group") se non va."""
+    if not isinstance(name, str) or not IDENTIFIER.match(name):
+        raise HubError("invalid_group", "nome non valido: minuscole, cifre, «-» e «_»")
+    if (
+        ProfileGroup.objects.filter(tenant=tenant, name=name)
+        .exclude(pk=group_pk)
+        .exists()
+    ):
+        raise HubError(
+            "invalid_group", f"esiste già un gruppo «{name}» in questo tenant"
+        )
+    if Profile.objects.filter(tenant=tenant, name=name).exists():
+        raise HubError(
+            "invalid_group", f"esiste già un profilo «{name}» in questo tenant"
+        )
+    members = list(dict.fromkeys(members))
+    if not members:
+        raise HubError("invalid_group", "serve almeno un membro")
+    if name in members:
+        raise HubError("invalid_group", "un gruppo non può contenere sé stesso")
+    profiles = {
+        p.name: p
+        for p in Profile.objects.filter(
+            tenant=tenant, name__in=members, agent__revoked_at__isnull=True
+        )
+    }
+    missing = [m for m in members if m not in profiles]
+    if missing:
+        raise HubError(
+            "invalid_group",
+            f"profili inesistenti in questo tenant: {', '.join(missing)}",
+        )
+    first = profiles[members[0]]
+    different = [
+        m
+        for m in members[1:]
+        if options_signature(profiles[m].options) != options_signature(first.options)
+    ]
+    if different:
+        raise HubError(
+            "invalid_group",
+            f"opzioni diverse da quelle di «{first.name}»: {', '.join(different)}",
+        )
+    return first.options
 
 
 # --- Creazione di un lavoro (§3.2) ------------------------------------------
@@ -340,26 +483,32 @@ def create_job(api_key, idempotency_key, upload, meta, source="client"):
         .filter(tenant=tenant, name=profile_name, agent__revoked_at__isnull=True)
         .first()
     )
+    group = None
     if profile is None:
+        # Un gruppo vale come profilo se almeno un suo membro esiste ancora.
+        group = ProfileGroup.objects.filter(tenant=tenant, name=profile_name).first()
+    if profile is None and (group is None or not group_member_profiles(group)):
         raise HubError(
             "unknown_profile",
             f"nessun agente offre il profilo «{profile_name}»",
             status=404,
         )
+    target = group or profile
+    accepts = group_accepts(group) if group else profile.accepts
 
     mime = sniff_mime(head)
     if mime is None:
         raise HubError(
             "unsupported_media", "il file non è un PDF, PNG o JPEG", status=415
         )
-    if mime not in profile.accepts:
+    if mime not in accepts:
         raise HubError(
             "unsupported_media",
-            f"il profilo «{profile_name}» non accetta {mime} (accetta: {', '.join(profile.accepts)})",
+            f"il profilo «{profile_name}» non accetta {mime} (accetta: {', '.join(accepts)})",
             status=415,
         )
 
-    options = resolve_options(profile, meta.get("options") or {})
+    options = resolve_options(target, meta.get("options") or {})
     copies = _int_field(meta, "copies", 1, 1, tenant.max_copies)
     expires_in = _int_field(
         meta,
@@ -386,8 +535,11 @@ def create_job(api_key, idempotency_key, upload, meta, source="client"):
         idempotency_key=idempotency_key,
         request_hash=request_hash,
         profile_name=profile_name,
-        agent=profile.agent,
-        printer=profile.printer,
+        # Per un gruppo agente e stampante si scelgono alla consegna.
+        group=group,
+        agent=profile.agent if profile else None,
+        printer=profile.printer if profile else "",
+        assigned_profile=profile.name if profile else "",
         options=options,
         copies=copies,
         title=title,
@@ -401,18 +553,20 @@ def create_job(api_key, idempotency_key, upload, meta, source="client"):
     )
     try:
         with transaction.atomic():
-            # Verifica la revoca anche se è arrivata durante la validazione.
-            active = (
-                Agent.objects.select_for_update()
-                .filter(pk=job.agent_id, tenant=tenant, revoked_at__isnull=True)
-                .exists()
-            )
-            if (
-                not active
-                or not Profile.objects.filter(
+            if group:
+                available = ProfileGroup.objects.filter(
+                    pk=group.pk, tenant=tenant
+                ).exists()
+            else:
+                # Verifica la revoca anche se è arrivata durante la validazione.
+                available = (
+                    Agent.objects.select_for_update()
+                    .filter(pk=job.agent_id, tenant=tenant, revoked_at__isnull=True)
+                    .exists()
+                ) and Profile.objects.filter(
                     pk=profile.pk, tenant=tenant, agent_id=job.agent_id
                 ).exists()
-            ):
+            if not available:
                 existing = _existing_for_key(api_key, idempotency_key, request_hash)
                 if existing:
                     return existing, False
@@ -428,7 +582,13 @@ def create_job(api_key, idempotency_key, upload, meta, source="client"):
             )
             job.save(force_insert=True)
             record_event(job, "created", source, {"state": job.state})
-            transaction.on_commit(lambda: notify.job_created(job))
+            if group:
+                # Sceglie subito un membro, se ce n'è uno disponibile; la
+                # notifica parte da `assign_group_job`.
+                assign_group_job(job.pk)
+                job.refresh_from_db()
+            else:
+                transaction.on_commit(lambda: notify.job_created(job))
     except IntegrityError:
         # Due richieste identiche in parallelo: ha vinto l'altra.
         job.file.delete(save=False)
@@ -592,6 +752,17 @@ def sync_profiles(agent, declared):
             )
             continue
 
+        if ProfileGroup.objects.filter(tenant_id=current.tenant_id, name=name).exists():
+            # Il nome appartiene a un gruppo configurato nell'admin: il client
+            # che lo usa deve arrivare al gruppo, non a questo profilo.
+            rejected.append(
+                {
+                    "name": name,
+                    "code": "profile_conflict",
+                    "message": "nome usato da un gruppo di profili dell'hub",
+                }
+            )
+            continue
         owner = (
             Profile.objects.select_for_update(of=("self",))
             .select_related("agent")
@@ -697,6 +868,8 @@ def hello(agent, msg, channel_name=None):
     )
     rejected = sync_profiles(agent, msg.get("profiles"))
     reconcile_in_flight(agent, msg.get("in_flight"))
+    # L'agente appena collegato può prendere i lavori di gruppo in attesa.
+    assign_group_jobs(agent.tenant_id)
     welcome = {
         "type": "welcome",
         "agent": agent.name,
@@ -738,6 +911,132 @@ def pending_offers(agent, job_id=None):
     return [offer_message(j) for j in jobs]
 
 
+def _member_load(profile):
+    """Carico di un membro: prima i lavori in `dispatched`/`spooled`, a parità
+    quelli già assegnati e in coda, poi il nome per un ordine stabile."""
+    jobs = Job.objects.filter(
+        tenant_id=profile.tenant_id,
+        agent_id=profile.agent_id,
+        assigned_profile=profile.name,
+    )
+    return (
+        jobs.filter(state__in=(Job.State.DISPATCHED, Job.State.SPOOLED)).count(),
+        jobs.filter(state=Job.State.QUEUED).count(),
+        profile.name,
+    )
+
+
+def assign_group_job(job_id, now=None):
+    """Sceglie agente e stampante per un lavoro di gruppo. Restituisce True se
+    il lavoro è passato a un membro nuovo.
+
+    Si (ri)assegna solo un lavoro `queued` il cui file non è mai stato
+    scaricato, e solo se non ha ancora un agente, se il suo agente è offline o
+    se non ha confermato entro PRINTHUB_REOFFER_AFTER. Il lock sulla riga (o la
+    transazione IMMEDIATE su SQLite) esclude il download in parallelo: vedi
+    `can_download`.
+    """
+    now = now or timezone.now()
+    cutoff = now - timedelta(seconds=settings.PRINTHUB_REOFFER_AFTER)
+    with transaction.atomic():
+        job = (
+            Job.objects.select_for_update()
+            .filter(
+                pk=job_id,
+                state=Job.State.QUEUED,
+                group__isnull=False,
+                downloaded_at__isnull=True,
+                expires_at__gt=now,
+            )
+            .first()
+        )
+        if job is None:
+            return False
+        group = ProfileGroup.objects.filter(
+            pk=job.group_id, tenant_id=job.tenant_id
+        ).first()
+        if group is None:
+            return False  # gruppo cancellato nel frattempo
+        online = set(
+            Agent.objects.filter(tenant_id=job.tenant_id)
+            .filter(Agent.online_filter(now))
+            .values_list("pk", flat=True)
+        )
+        current = job.agent_id
+        if current is not None:
+            unconfirmed = job.offered_at is not None and job.offered_at < cutoff
+            if current in online and not unconfirmed:
+                return False
+        candidates = [
+            p
+            for p in group_member_profiles(group)
+            if p.agent_id in online
+            and job.mime in p.accepts
+            and member_compatible(group, p)
+        ]
+        # Un agente che non ha confermato non riceve di nuovo lo stesso lavoro,
+        # se c'è un'alternativa.
+        others = [p for p in candidates if p.agent_id != current]
+        candidates = others or candidates
+        if not candidates:
+            return False
+        chosen = min(candidates, key=_member_load)
+        if chosen.agent_id == current and chosen.name == job.assigned_profile:
+            return False
+        # Stesso lock di revoke_agent: un agente revocato non riceve lavori.
+        if (
+            not Agent.objects.select_for_update()
+            .filter(pk=chosen.agent_id, revoked_at__isnull=True)
+            .exists()
+        ):
+            return False
+        previous = (
+            Agent.objects.filter(pk=current).values_list("name", flat=True).first()
+            if current
+            else None
+        )
+        job.agent = chosen.agent
+        job.printer = chosen.printer
+        job.assigned_profile = chosen.name
+        job.offered_at = None
+        # Senza `updated_at`: resta l'ultima transizione di stato.
+        job.save(update_fields=["agent", "printer", "assigned_profile", "offered_at"])
+        record_event(
+            job,
+            "assigned",
+            "hub",
+            {
+                "agent": chosen.agent.name,
+                "profile": chosen.name,
+                "printer": chosen.printer,
+                "previous_agent": previous,
+            },
+        )
+        transaction.on_commit(lambda: notify.job_created(job))
+    return True
+
+
+def assign_group_jobs(tenant_id):
+    """Assegna i lavori di gruppo in attesa e riassegna quelli fermi su un
+    agente offline o che non conferma. Restituisce quanti ne ha spostati."""
+    now = timezone.now()
+    cutoff = now - timedelta(seconds=settings.PRINTHUB_REOFFER_AFTER)
+    online = Agent.objects.filter(tenant_id=tenant_id).filter(Agent.online_filter(now))
+    ids = list(
+        Job.objects.filter(
+            tenant_id=tenant_id,
+            state=Job.State.QUEUED,
+            group__isnull=False,
+            downloaded_at__isnull=True,
+            expires_at__gt=now,
+        )
+        .filter(Q(agent__isnull=True) | ~Q(agent__in=online) | Q(offered_at__lt=cutoff))
+        .order_by("created_at")
+        .values_list("pk", flat=True)
+    )
+    return sum(assign_group_job(job_id, now) for job_id in ids)
+
+
 def stale_offers(agent):
     """Rete di sicurezza per le connessioni aperte: lavori in coda mai proposti,
     o proposti da più di PRINTHUB_REOFFER_AFTER secondi senza `job.ack`.
@@ -748,6 +1047,9 @@ def stale_offers(agent):
     """
     if agent_revoked(agent):
         return []
+    # Prima si riassegnano i lavori di gruppo fermi, poi si ripropone il resto:
+    # così un agente che non conferma non si riprende il lavoro appena tolto.
+    assign_group_jobs(agent.tenant_id)
     cutoff = timezone.now() - timedelta(seconds=settings.PRINTHUB_REOFFER_AFTER)
     stale = Job.objects.filter(agent=agent, state=Job.State.QUEUED).filter(
         Q(offered_at__isnull=True) | Q(offered_at__lt=cutoff)
@@ -847,17 +1149,29 @@ def reject_job(agent, job_id, code, message=""):
 
 
 def can_download(agent, job_id):
-    """Il file si serve solo all'agente assegnato e solo finché deve stamparlo."""
-    return (
-        Job.objects.filter(
-            pk=job_id,
-            agent=agent,
-            state__in=Job.PENDING_STATES,
-            file_purged_at__isnull=True,
+    """Il file si serve solo all'agente assegnato e solo finché deve stamparlo.
+
+    Registra il primo download nella stessa transazione che controlla
+    l'assegnazione: dopo, il lavoro non passa più a un altro membro del gruppo;
+    prima, un lavoro riassegnato non si scarica più dal vecchio agente.
+    """
+    with transaction.atomic():
+        job = (
+            Job.objects.select_for_update()
+            .filter(
+                pk=job_id,
+                agent=agent,
+                state__in=Job.PENDING_STATES,
+                file_purged_at__isnull=True,
+            )
+            .exclude(file="")
+            .first()
         )
-        .exclude(file="")
-        .first()
-    )
+        if job is not None and job.downloaded_at is None:
+            job.downloaded_at = timezone.now()
+            job.save(update_fields=["downloaded_at"])
+            record_event(job, "downloaded", "agent")
+    return job
 
 
 # --- Manutenzione -----------------------------------------------------------

@@ -44,9 +44,7 @@ def client_api(view):
 @require_GET
 @client_api
 def profiles(request, key):
-    return JsonResponse(
-        {"profiles": [services.profile_to_dict(p) for p in services.profiles_for(key)]}
-    )
+    return JsonResponse({"profiles": services.client_profiles(key)})
 
 
 @require_http_methods(["GET", "POST"])
