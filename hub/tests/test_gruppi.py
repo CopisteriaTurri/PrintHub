@@ -1,12 +1,16 @@
 """Gruppi di profili: un lavoro va al primo membro libero tra stampanti uguali."""
 
+import importlib
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest import mock
 
 from asgiref.sync import sync_to_async
 from channels.testing import WebsocketCommunicator
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db.models import QuerySet
+from django.db.utils import ConnectionDoesNotExist
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -569,6 +573,162 @@ class GruppiAdminTests(TestCase):
             reverse("admin:hub_profilegroup_change", args=[self.w["group"].pk])
         )
         self.assertContains(change, "escluso: opzioni diverse da quelle del gruppo")
+
+    def change_group(self, **data):
+        return self.client.post(
+            reverse("admin:hub_profilegroup_change", args=[self.w["group"].pk]),
+            {"name": "foto", "description": "10x15", **data},
+        )
+
+    def test_salvare_il_gruppo_conserva_i_membri_assenti(self):
+        # L'agente di foto-b è revocato: il suo profilo non esiste più.
+        services.revoke_agent(self.w["b"])
+        change = self.client.get(
+            reverse("admin:hub_profilegroup_change", args=[self.w["group"].pk])
+        )
+        self.assertContains(change, "togli i membri assenti")
+        self.assertContains(change, "Senza un profilo attivo oggi: foto-b")
+
+        response = self.change_group(member_profiles=self.profile_pks("foto-a"))
+        self.assertEqual(response.status_code, 302, response.content)
+        group = ProfileGroup.objects.get(pk=self.w["group"].pk)
+        self.assertEqual(group.description, "10x15")
+        self.assertEqual(group.members, ["foto-a", "foto-b"])
+        self.assertEqual(group.options, FINITURA)
+
+        # Togliere il membro assente è una scelta esplicita.
+        response = self.change_group(
+            member_profiles=self.profile_pks("foto-a"), remove_absent="on"
+        )
+        self.assertEqual(response.status_code, 302, response.content)
+        group.refresh_from_db()
+        self.assertEqual(group.members, ["foto-a"])
+
+    def test_gruppo_con_tutti_i_membri_assenti_si_salva_lo_stesso(self):
+        services.revoke_agent(self.w["a"])
+        services.revoke_agent(self.w["b"])
+        response = self.change_group()
+        self.assertEqual(response.status_code, 302, response.content)
+        group = ProfileGroup.objects.get(pk=self.w["group"].pk)
+        self.assertEqual(group.members, ["foto-a", "foto-b"])
+        self.assertEqual(group.options, FINITURA)
+        # Senza membri il gruppo non si può salvare.
+        response = self.change_group(remove_absent="on")
+        self.assertContains(response, "almeno un membro")
+
+    def test_senza_membri_assenti_la_casella_non_compare(self):
+        change = self.client.get(
+            reverse("admin:hub_profilegroup_change", args=[self.w["group"].pk])
+        )
+        self.assertNotContains(change, "togli i membri assenti")
+
+
+class OpzioniDiTipoMistoTests(TempMediaMixin, TestCase):
+    def test_firma_con_valori_di_tipo_misto(self):
+        opzioni = {
+            "carta": {
+                "default": "a",
+                "values": [{"value": 1}, {"value": "a"}, {"value": True}],
+            }
+        }
+        rovesciate = {
+            "carta": {
+                "default": "a",
+                "values": [{"value": True}, {"value": "a"}, {"value": 1}],
+            }
+        }
+        self.assertEqual(
+            services.options_signature(opzioni), services.options_signature(rovesciate)
+        )
+        # 1, "1" e true restano valori diversi.
+        stringhe = {
+            "carta": {
+                "default": "a",
+                "values": [{"value": "1"}, {"value": "a"}, {"value": "true"}],
+            }
+        }
+        self.assertNotEqual(
+            services.options_signature(opzioni), services.options_signature(stringhe)
+        )
+
+    def test_gruppo_con_membro_dalle_opzioni_miste(self):
+        w = make_world()
+        opzioni = {"carta": {"default": "a", "values": [{"value": 1}, {"value": "a"}]}}
+        agent, _ = Agent.create(w["tenant"], "pc-misto")
+        rejected = services.sync_profiles(agent, [foto("misto", "X", opzioni)])
+        self.assertEqual(rejected, [])
+        options = services.validate_group(w["tenant"], "gruppo-misto", ["misto"])
+        group = ProfileGroup.objects.create(
+            tenant=w["tenant"], name="gruppo-misto", members=["misto"], options=options
+        )
+        valori = services.group_to_dict(group)["options"]["carta"]["values"]
+        self.assertEqual([v["value"] for v in valori], [1, "a"])
+        services.agent_connected(agent, "canale-misto")
+        job, _ = services.create_job(
+            w["key"],
+            "k1",
+            SimpleUploadedFile("f.pdf", PDF),
+            {"profile": "gruppo-misto"},
+        )
+        self.assertEqual(job.agent, agent)
+
+
+class LockSugliAgentiTests(GruppiTestCase):
+    """Su PostgreSQL scrivere `job.agent_id` prende FOR KEY SHARE sulla riga
+    dell'agente: un FOR UPDATE tenuto da `hello` lo bloccherebbe e `hello` e il
+    giro di assegnazione andrebbero in deadlock. SQLite non ha lock di riga e
+    non può riprodurlo: qui si verifica che ogni lock su Agent sia FOR NO KEY
+    UPDATE, compatibile con quello della chiave esterna."""
+
+    def test_i_lock_sugli_agenti_non_bloccano_la_chiave_esterna(self):
+        chiamate = []
+        originale = QuerySet.select_for_update
+
+        def registra(qs, *args, **kwargs):
+            chiamate.append((qs.model, kwargs.get("no_key", False)))
+            return originale(qs, *args, **kwargs)
+
+        with mock.patch.object(QuerySet, "select_for_update", registra):
+            self.online(self.a, self.b)
+            self.job("k1")
+            services.create_job(
+                self.w["key"],
+                "k2",
+                SimpleUploadedFile("f.pdf", PDF),
+                {"profile": "foto-a"},
+            )
+            services.hello(
+                self.a,
+                {"protocol": 1, "profiles": [foto("foto-a", "DNP A")]},
+                channel_name="canale-pc-foto-a",
+            )
+            services.revoke_agent(self.b)
+        sugli_agenti = [no_key for model, no_key in chiamate if model is Agent]
+        # agent_connected ×2, create_job del profilo singolo, hello,
+        # sync_profiles, revoke_agent.
+        self.assertGreaterEqual(len(sugli_agenti), 6)
+        self.assertTrue(all(sugli_agenti), chiamate)
+
+
+class Migrazione0008Tests(TestCase):
+    def test_il_backfill_scrive_sul_database_che_si_sta_migrando(self):
+        modulo = importlib.import_module("hub.migrations.0008_gruppi_di_profili")
+        from django.apps import apps
+
+        # Un alias diverso da `default` va usato davvero, non ignorato.
+        editor = SimpleNamespace(connection=SimpleNamespace(alias="copia"))
+        with self.assertRaises(ConnectionDoesNotExist):
+            modulo.copia_profilo_assegnato(apps, editor)
+
+        w = make_world()
+        job, _ = services.create_job(
+            w["key"], "k1", SimpleUploadedFile("f.pdf", PDF), {"profile": "fattura"}
+        )
+        Job.objects.filter(pk=job.pk).update(assigned_profile="")
+        editor = SimpleNamespace(connection=SimpleNamespace(alias="default"))
+        modulo.copia_profilo_assegnato(apps, editor)
+        job.refresh_from_db()
+        self.assertEqual(job.assigned_profile, "fattura")
 
 
 class GruppiSocketTests(TempMediaMixin, TransactionTestCase):

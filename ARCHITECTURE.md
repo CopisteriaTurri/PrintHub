@@ -77,6 +77,9 @@ suo. Il protocollo dell'agente non cambia: l'agente vede solo i propri profili.
   `profile_conflict` con un `message` al posto di `owner`. I membri si
   salvano per nome, non come chiave esterna: un profilo cancellato e poi
   ridichiarato (es. agente revocato e riabilitato) torna membro da solo.
+  Per lo stesso motivo salvare il gruppo nell'admin conserva i membri che oggi
+  non hanno un profilo attivo (elencati nel form): si tolgono solo spuntando
+  «togli i membri assenti».
 - **Opzioni.** Al salvataggio nell'admin i membri devono avere opzioni
   compatibili (stessi nomi, valori e default; le etichette contano poco) e il
   gruppo ne salva una copia in `options`: è quella che vedono i client e il
@@ -114,11 +117,21 @@ suo. Il protocollo dell'agente non cambia: l'agente vede solo i propri profili.
   il download il lavoro non si sposta, dopo la riassegnazione il vecchio
   agente riceve 404 sul file e i suoi `job.ack`/`job.update` vengono ignorati
   (il lavoro non è più suo), quindi non può stamparlo.
-  L'assegnazione non blocca la riga dell'agente scelto (gira anche dentro
-  `hello`, che tiene il lock del proprio agente: due `hello` in parallelo
-  andrebbero in deadlock). Se la revoca arriva subito dopo, il lavoro resta
-  a un agente revocato, che non può scaricarlo e vale come offline: il giro
-  successivo lo riassegna.
+  L'assegnazione gira anche dentro `hello`, che tiene il lock sulla riga del
+  proprio agente, e non blocca esplicitamente la riga dell'agente scelto. Su
+  PostgreSQL però scrivere `job.agent_id` prende il lock implicito della FK
+  (`FOR KEY SHARE`) sulla riga dell'agente scelto: con un `FOR UPDATE`, un
+  `hello` e un giro di assegnazione (o due `hello`) si aspetterebbero a
+  vicenda. Per questo **tutti i lock sulle righe `Agent` sono
+  `select_for_update(no_key=True)`** (`FOR NO KEY UPDATE`, compatibile con
+  `FOR KEY SHARE`): servono solo a serializzare chi modifica l'agente
+  (`hello`, `sync_profiles`, `agent_connected`, `revoke_agent`,
+  `create_job`), non a impedire che un lavoro lo referenzi. Un lock nuovo su
+  una riga `Agent` deve seguire la stessa regola. Su SQLite `select_for_update`
+  non genera SQL e le scritture sono serializzate da `BEGIN IMMEDIATE`.
+  Se la revoca arriva subito dopo l'assegnazione, il lavoro resta a un agente
+  revocato, che non può scaricarlo e vale come offline: il giro successivo lo
+  riassegna.
 
 ### Consegna
 
@@ -233,8 +246,10 @@ scheda, eventuale codice futuro) passano da `services.revoke_agent`: salva
 
 - La revoca elimina i profili dell'agente nella stessa transazione che salva
   `revoked_at`. I lavori già assegnati conservano agente, profilo e scadenza,
-  tranne i lavori di gruppo mai scaricati: per la riassegnazione un agente
-  revocato vale come offline e passano a un altro membro.
+  tranne i lavori di gruppo ancora `queued` e mai scaricati: per la
+  riassegnazione un agente revocato vale come offline e passano a un altro
+  membro, se ce n'è uno disponibile. Un lavoro `dispatched` resta all'agente
+  revocato anche se il download non è registrato.
   Una richiesta idempotente continua a restituire il lavoro esistente.
 - I profili rimasti da revoche precedenti sono esclusi da `GET /api/v1/profiles`
   e la creazione di un nuovo lavoro restituisce `unknown_profile`. Un agente

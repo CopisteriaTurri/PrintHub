@@ -121,6 +121,11 @@ class ProfileGroupForm(forms.ModelForm):
         help_text="Profili con le stesse opzioni, dello stesso tenant del gruppo.",
     )
 
+    remove_absent = forms.BooleanField(
+        label="togli i membri assenti",
+        required=False,
+    )
+
     class Meta:
         model = ProfileGroup
         fields = ["tenant", "name", "description"]
@@ -129,9 +134,26 @@ class ProfileGroupForm(forms.ModelForm):
         super().__init__(*args, **kwargs)
         field = self.fields["member_profiles"]
         field.label_from_instance = lambda p: f"{p.tenant} / {p.name} ({p.agent})"
+        # Membri salvati senza un profilo attivo oggi (agente revocato, profilo
+        # tolto per un momento): non sono tra le scelte, ma salvando restano
+        # nel gruppo, salvo scelta esplicita.
+        self.absent = []
         if self.instance.pk:
-            field.initial = Profile.objects.filter(
-                tenant_id=self.instance.tenant_id, name__in=self.instance.members
+            present = Profile.objects.filter(
+                tenant_id=self.instance.tenant_id,
+                name__in=self.instance.members,
+                agent__revoked_at__isnull=True,
+            )
+            field.initial = present
+            names = {p.name for p in present}
+            self.absent = [m for m in self.instance.members if m not in names]
+        if self.absent:
+            field.required = False
+            self.fields["remove_absent"].help_text = (
+                "Senza un profilo attivo oggi: "
+                + ", ".join(self.absent)
+                + ". Restano nel gruppo e riprendono a ricevere lavori quando un "
+                "agente li offre di nuovo; spunta per toglierli."
             )
 
     def clean(self):
@@ -146,13 +168,16 @@ class ProfileGroupForm(forms.ModelForm):
             raise forms.ValidationError(
                 "I membri devono appartenere al tenant del gruppo."
             )
-        members = sorted(p.name for p in profiles)
+        absent = [] if data.get("remove_absent") else self.absent
+        members = sorted({p.name for p in profiles} | set(absent))
         try:
-            self.instance.options = services.validate_group(
-                tenant, data["name"], members, group_pk=self.instance.pk
+            options = services.validate_group(
+                tenant, data["name"], members, group_pk=self.instance.pk, absent=absent
             )
         except services.HubError as exc:
             raise forms.ValidationError(exc.message) from None
+        if options is not None:
+            self.instance.options = options
         self.instance.members = members
         return data
 
@@ -171,7 +196,11 @@ class ProfileGroupAdmin(admin.ModelAdmin):
 
     def get_fields(self, request, obj=None):
         fields = ["tenant", "name", "description", "member_profiles"]
-        return fields + ["members_status"] if obj is not None else fields
+        if obj is None:
+            return fields
+        if any(m["status"] == "missing" for m in services.group_members_status(obj)):
+            fields.append("remove_absent")
+        return fields + ["members_status"]
 
     @admin.display(description="membri")
     def member_names(self, obj):

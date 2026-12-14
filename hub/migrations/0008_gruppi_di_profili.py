@@ -7,9 +7,11 @@ from django.db import migrations, models
 def copia_profilo_assegnato(apps, schema_editor):
     # Prima dei gruppi il profilo richiesto era anche quello dell'agente.
     Job = apps.get_model("hub", "Job")
-    Job.objects.filter(assigned_profile="").update(
-        assigned_profile=models.F("profile_name")
-    )
+    # Sul database che si sta migrando (es. l'alias temporaneo di
+    # `copy_database_to_sqlite`), non su `default`.
+    Job.objects.using(schema_editor.connection.alias).filter(
+        assigned_profile=""
+    ).update(assigned_profile=models.F("profile_name"))
 
 
 class Migration(migrations.Migration):

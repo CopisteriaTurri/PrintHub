@@ -187,11 +187,19 @@ def client_profiles(api_key):
 
 def options_signature(options):
     """Le opzioni ridotte a quello che conta per validare un lavoro: nomi,
-    valori ammessi e default. Le etichette possono cambiare da un membro all'altro."""
+    valori ammessi e default. Le etichette possono cambiare da un membro all'altro.
+
+    I valori sono serializzati in JSON prima di ordinarli: un agente può
+    dichiararne di tipi diversi (`1` e `"a"`), che `sorted` non sa confrontare,
+    e così `1`, `"1"` e `true` restano distinti."""
+
+    def as_json(value):
+        return json.dumps(value, sort_keys=True)
+
     return {
         name: {
-            "default": spec.get("default"),
-            "values": sorted(v["value"] for v in spec.get("values", [])),
+            "default": as_json(spec.get("default")),
+            "values": sorted(as_json(v["value"]) for v in spec.get("values", [])),
         }
         for name, spec in (options or {}).items()
     }
@@ -265,9 +273,13 @@ def group_members_status(group):
     return out
 
 
-def validate_group(tenant, name, members, group_pk=None):
+def validate_group(tenant, name, members, group_pk=None, absent=()):
     """Controlla un gruppo prima del salvataggio nell'admin e restituisce le
-    opzioni comuni ai membri. Solleva HubError("invalid_group") se non va."""
+    opzioni comuni ai membri. Solleva HubError("invalid_group") se non va.
+
+    `absent` sono i membri già salvati che oggi non hanno un profilo attivo:
+    restano nel gruppo senza contare per le opzioni. Se nessun membro ha un
+    profilo attivo restituisce None (le opzioni salvate non cambiano)."""
     if not isinstance(name, str) or not IDENTIFIER.match(name):
         raise HubError("invalid_group", "nome non valido: minuscole, cifre, «-» e «_»")
     if (
@@ -293,16 +305,19 @@ def validate_group(tenant, name, members, group_pk=None):
             tenant=tenant, name__in=members, agent__revoked_at__isnull=True
         )
     }
-    missing = [m for m in members if m not in profiles]
+    missing = [m for m in members if m not in profiles and m not in absent]
     if missing:
         raise HubError(
             "invalid_group",
             f"profili inesistenti in questo tenant: {', '.join(missing)}",
         )
-    first = profiles[members[0]]
+    present = [m for m in members if m in profiles]
+    if not present:
+        return None
+    first = profiles[present[0]]
     different = [
         m
-        for m in members[1:]
+        for m in present[1:]
         if options_signature(profiles[m].options) != options_signature(first.options)
     ]
     if different:
@@ -560,7 +575,7 @@ def create_job(api_key, idempotency_key, upload, meta, source="client"):
             else:
                 # Verifica la revoca anche se è arrivata durante la validazione.
                 available = (
-                    Agent.objects.select_for_update()
+                    Agent.objects.select_for_update(no_key=True)
                     .filter(pk=job.agent_id, tenant=tenant, revoked_at__isnull=True)
                     .exists()
                 ) and Profile.objects.filter(
@@ -722,7 +737,7 @@ def sync_profiles(agent, declared):
     malformati vengono rifiutati singolarmente senza bloccare gli altri.
     """
     # Usa lo stato persistito e lo stesso lock di revoke_agent anche fuori da hello.
-    current = Agent.objects.select_for_update().get(pk=agent.pk)
+    current = Agent.objects.select_for_update(no_key=True).get(pk=agent.pk)
     if current.revoked_at is not None:
         raise HubError("connection_replaced", "connessione non più attiva")
 
@@ -804,7 +819,7 @@ def agent_connected(agent, channel_name):
     """Registra la connessione. Restituisce il canale della connessione
     precedente, se c'era, da chiudere: vale l'ultima."""
     with transaction.atomic():
-        a = Agent.objects.select_for_update().get(pk=agent.pk)
+        a = Agent.objects.select_for_update(no_key=True).get(pk=agent.pk)
         previous = a.channel_name if a.channel_name != channel_name else ""
         a.channel_name = channel_name
         a.connected_at = a.last_seen_at = timezone.now()
@@ -836,7 +851,7 @@ def agent_revoked(agent):
 @transaction.atomic
 def revoke_agent(agent):
     """Revoca il token, libera i profili e chiude la connessione dopo il commit."""
-    current = Agent.objects.select_for_update().get(pk=agent.pk)
+    current = Agent.objects.select_for_update(no_key=True).get(pk=agent.pk)
     if current.revoked_at is None:
         current.revoked_at = timezone.now()
         current.save(update_fields=["revoked_at"])
@@ -854,7 +869,7 @@ def hello(agent, msg, channel_name=None):
         )
     if channel_name is not None:
         current = (
-            Agent.objects.select_for_update()
+            Agent.objects.select_for_update(no_key=True)
             .filter(pk=agent.pk, channel_name=channel_name, revoked_at__isnull=True)
             .exists()
         )
@@ -987,11 +1002,14 @@ def assign_group_job(job_id, now=None):
         chosen = min(candidates, key=_member_load)
         if chosen.agent_id == current and chosen.name == job.assigned_profile:
             return False
-        # Nessun lock sulla riga dell'agente scelto: chi chiama (es. `hello`)
-        # può tenere quello del proprio agente, e due `hello` in parallelo
-        # andrebbero in deadlock. Una revoca che arriva subito dopo lascia il
-        # lavoro a un agente revocato, che vale come offline: il giro
-        # successivo lo riassegna (il file non può averlo scaricato).
+        # Nessun lock esplicito sulla riga dell'agente scelto. Su PostgreSQL
+        # scrivere `agent_id` prende comunque il lock implicito della FK
+        # (FOR KEY SHARE) su quella riga, mentre chi chiama (es. `hello`) può
+        # tenere il lock del proprio agente: per questo i lock sulle righe
+        # Agent sono tutti `no_key=True` (FOR NO KEY UPDATE), che non lo
+        # blocca. Una revoca che arriva subito dopo lascia il lavoro a un
+        # agente revocato, che vale come offline: il giro successivo lo
+        # riassegna (il file non può averlo scaricato).
         if not Agent.objects.filter(
             pk=chosen.agent_id, revoked_at__isnull=True
         ).exists():
