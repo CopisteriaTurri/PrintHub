@@ -114,6 +114,11 @@ suo. Il protocollo dell'agente non cambia: l'agente vede solo i propri profili.
   il download il lavoro non si sposta, dopo la riassegnazione il vecchio
   agente riceve 404 sul file e i suoi `job.ack`/`job.update` vengono ignorati
   (il lavoro non è più suo), quindi non può stamparlo.
+  L'assegnazione non blocca la riga dell'agente scelto (gira anche dentro
+  `hello`, che tiene il lock del proprio agente: due `hello` in parallelo
+  andrebbero in deadlock). Se la revoca arriva subito dopo, il lavoro resta
+  a un agente revocato, che non può scaricarlo e vale come offline: il giro
+  successivo lo riassegna.
 
 ### Consegna
 

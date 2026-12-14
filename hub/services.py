@@ -653,8 +653,10 @@ def cancel_job(api_key, job_id):
     prova a toglierlo dalla coda del sistema operativo; lo stato lo riporterà lui."""
     with transaction.atomic():
         job = get_job(api_key, job_id)
+        # `of`: l'agente è nullable (lavori di gruppo) e PostgreSQL non blocca
+        # il lato nullable di un outer join.
         job = (
-            Job.objects.select_for_update()
+            Job.objects.select_for_update(of=("self",))
             .select_related("agent", "api_key")
             .get(pk=job.pk)
         )
@@ -902,7 +904,9 @@ def pending_offers(agent, job_id=None):
     jobs = list(qs.order_by("created_at"))
     if jobs:
         with transaction.atomic():
-            Job.objects.filter(pk__in=[j.pk for j in jobs]).update(
+            # Solo i lavori ancora suoi: uno appena riassegnato non deve far
+            # partire il timer di conferma del nuovo agente.
+            Job.objects.filter(pk__in=[j.pk for j in jobs], agent=agent).update(
                 offered_at=timezone.now()
             )
             JobEvent.objects.bulk_create(
@@ -983,12 +987,14 @@ def assign_group_job(job_id, now=None):
         chosen = min(candidates, key=_member_load)
         if chosen.agent_id == current and chosen.name == job.assigned_profile:
             return False
-        # Stesso lock di revoke_agent: un agente revocato non riceve lavori.
-        if (
-            not Agent.objects.select_for_update()
-            .filter(pk=chosen.agent_id, revoked_at__isnull=True)
-            .exists()
-        ):
+        # Nessun lock sulla riga dell'agente scelto: chi chiama (es. `hello`)
+        # può tenere quello del proprio agente, e due `hello` in parallelo
+        # andrebbero in deadlock. Una revoca che arriva subito dopo lascia il
+        # lavoro a un agente revocato, che vale come offline: il giro
+        # successivo lo riassegna (il file non può averlo scaricato).
+        if not Agent.objects.filter(
+            pk=chosen.agent_id, revoked_at__isnull=True
+        ).exists():
             return False
         previous = (
             Agent.objects.filter(pk=current).values_list("name", flat=True).first()
