@@ -2,6 +2,7 @@
 
 import importlib
 from datetime import timedelta
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
@@ -9,7 +10,7 @@ from asgiref.sync import sync_to_async
 from channels.testing import WebsocketCommunicator
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db.models import QuerySet
+from django.db.models import ProtectedError, QuerySet
 from django.db.utils import ConnectionDoesNotExist
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
@@ -217,8 +218,8 @@ class RiassegnazioneTests(GruppiTestCase):
         event = JobEvent.objects.filter(job=job, kind="assigned").last()
         self.assertEqual(event.details["previous_agent"], "pc-foto-a")
         # Il vecchio agente non può più scaricare il file, il nuovo sì.
-        self.assertIsNone(services.can_download(self.a, job.pk))
-        self.assertIsNotNone(services.can_download(self.b, job.pk))
+        self.assertIsNone(services.download_job_file(self.a, job.pk))
+        self.assertIsNotNone(services.download_job_file(self.b, job.pk))
         self.assertEqual(services.pending_offers(self.a), [])
 
     def test_agente_che_non_conferma_entro_reoffer_after(self):
@@ -246,10 +247,65 @@ class RiassegnazioneTests(GruppiTestCase):
         self.assertEqual([o["job_id"] for o in offers], [job.pk])
         self.assertEqual(JobEvent.objects.filter(job=job, kind="assigned").count(), 1)
 
+    def test_lettura_fallita_lascia_il_lavoro_riassegnabile(self):
+        self.online(self.a)
+        job = self.job("k1")
+        with mock.patch.object(job.file.storage, "open", side_effect=OSError):
+            with self.assertRaises(OSError):
+                services.download_job_file(self.a, job.pk)
+        job.refresh_from_db()
+        self.assertIsNone(job.downloaded_at)
+        self.assertFalse(JobEvent.objects.filter(job=job, kind="downloaded").exists())
+
+        self.offline(self.a)
+        self.online(self.b)
+        self.assertTrue(services.assign_group_job(job.pk))
+        self.assertEqual(self.agent_of(job), self.b)
+
+    def test_scadenza_tra_selezione_e_assegnazione(self):
+        job = self.job("k1")
+        self.online(self.a)
+        with mock.patch.object(
+            services.timezone, "now", side_effect=[job.created_at, job.expires_at]
+        ):
+            self.assertEqual(services.assign_group_jobs(job.tenant_id), 0)
+        self.assertIsNone(self.agent_of(job))
+        self.assertFalse(JobEvent.objects.filter(job=job, kind="assigned").exists())
+
+    def test_notifica_fallita_non_annulla_assegnazione(self):
+        job = self.job("k1")
+        self.online(self.a)
+        with mock.patch.object(
+            services.notify, "job_created", side_effect=RuntimeError
+        ):
+            with self.assertLogs("django.test", level="ERROR"):
+                with self.captureOnCommitCallbacks(execute=True):
+                    self.assertTrue(services.assign_group_job(job.pk))
+        self.assertEqual(
+            [o["job_id"] for o in services.pending_offers(self.a)], [job.pk]
+        )
+
+    def test_opzioni_salvate_non_piu_ammesse_dal_gruppo(self):
+        job = self.job("k1", options={"finitura": "lucida"})
+        group = self.w["group"]
+        opzioni = {
+            "finitura": {"default": "opaca", "values": [{"value": "opaca"}]},
+        }
+        services.sync_profiles(self.b, [foto("foto-b", "DNP B", opzioni)])
+        group.options = opzioni
+        group.members = ["foto-b"]
+        group.save(update_fields=["options", "members"])
+        self.online(self.b)
+
+        self.assertFalse(services.assign_group_job(job.pk))
+        job.refresh_from_db()
+        self.assertIsNone(job.agent)
+        self.assertEqual(job.options, {"finitura": "lucida"})
+
     def test_lavoro_scaricato_non_passa_mai_a_un_altro_agente(self):
         self.online(self.a)
         job = self.job("k1")
-        self.assertIsNotNone(services.can_download(self.a, job.pk))
+        self.assertIsNotNone(services.download_job_file(self.a, job.pk))
         job.refresh_from_db()
         self.assertIsNotNone(job.downloaded_at)
         self.assertTrue(JobEvent.objects.filter(job=job, kind="downloaded").exists())
@@ -264,7 +320,7 @@ class RiassegnazioneTests(GruppiTestCase):
     def test_lavoro_consegnato_non_passa_mai_a_un_altro_agente(self):
         self.online(self.a)
         job = self.job("k1")
-        services.can_download(self.a, job.pk)
+        services.download_job_file(self.a, job.pk)
         services.ack_job(self.a, job.pk)
         self.offline(self.a)
         self.online(self.b)
@@ -298,9 +354,9 @@ class RiassegnazioneTests(GruppiTestCase):
         self.online(self.b)
         real = services.assign_group_job
 
-        def download_in_mezzo(job_id, now=None):
-            self.assertIsNotNone(services.can_download(self.a, job_id))
-            return real(job_id, now)
+        def download_in_mezzo(job_id):
+            self.assertIsNotNone(services.download_job_file(self.a, job_id))
+            return real(job_id)
 
         with mock.patch.object(services, "assign_group_job", download_in_mezzo):
             self.assertEqual(services.assign_group_jobs(self.w["tenant"].pk), 0)
@@ -316,7 +372,7 @@ class RiassegnazioneTests(GruppiTestCase):
         self.offline(self.a)
         self.online(self.b)
         self.assertTrue(services.assign_group_job(job.pk))
-        self.assertIsNone(services.can_download(self.a, job.pk))
+        self.assertIsNone(services.download_job_file(self.a, job.pk))
         job.refresh_from_db()
         self.assertIsNone(job.downloaded_at)
         # Gli aggiornamenti del vecchio agente vengono ignorati.
@@ -345,9 +401,23 @@ class IdempotenzaGruppiTests(GruppiTestCase):
             self.job("k1", copies=2)
         self.assertEqual(ctx.exception.code, "idempotency_conflict")
 
+    def test_blocca_cancellazione_del_gruppo_con_lavori_senza_agente(self):
+        job = self.job("k1")
+        group = self.w["group"]
+        with self.assertRaises(ProtectedError):
+            group.delete()
+        with self.assertRaises(ProtectedError):
+            ProfileGroup.objects.filter(pk=group.pk).delete()
+        job.refresh_from_db()
+        self.assertEqual(job.group, group)
+        self.assertIsNone(job.agent)
+
     def test_idempotenza_anche_se_il_gruppo_sparisce(self):
         job = self.job("k1")
+        services.cancel_job(self.w["key"], job.pk)
         self.w["group"].delete()
+        job.refresh_from_db()
+        self.assertIsNone(job.group)
         again = self.job("k1")
         self.assertEqual(again.pk, job.pk)
 
@@ -465,6 +535,16 @@ class ProfiliApiTests(GruppiTestCase):
     def test_gruppo_offline_se_nessun_membro_e_online(self):
         self.assertFalse(self.get_profiles()["foto"]["online"])
 
+    def test_gruppo_offline_se_i_membri_non_condividono_formati(self):
+        tenant = self.w["tenant"]
+        tenant.profiles.filter(name="foto-a").update(accepts=["application/pdf"])
+        tenant.profiles.filter(name="foto-b").update(accepts=["image/png"])
+        self.online(self.a)
+        group = self.get_profiles()["foto"]
+        self.assertEqual(group["accepts"], [])
+        self.assertFalse(group["online"])
+        self.assertTrue(group["members"][0]["online"])
+
     def test_gruppo_non_ammesso_dalla_api_key(self):
         self.w["key"].allowed_profiles = ["fattura"]
         self.w["key"].save()
@@ -519,6 +599,31 @@ class GruppiAdminTests(TestCase):
             str(p.pk)
             for p in self.w["tenant"].profiles.filter(name__in=names).order_by("name")
         ]
+
+    def test_admin_blocca_cancellazione_singola_e_multipla(self):
+        group = self.w["group"]
+        with self.settings(MEDIA_ROOT=self.enterContext(TemporaryDirectory())):
+            job, _ = services.create_job(
+                self.w["key"],
+                "in-attesa",
+                SimpleUploadedFile("f.pdf", PDF),
+                {"profile": "foto"},
+            )
+        single = self.client.post(
+            reverse("admin:hub_profilegroup_delete", args=[group.pk]), {"post": "yes"}
+        )
+        self.assertEqual(single.status_code, 200)
+        bulk = self.client.post(
+            reverse("admin:hub_profilegroup_changelist"),
+            {
+                "action": "delete_selected",
+                "_selected_action": [group.pk],
+                "post": "yes",
+            },
+        )
+        self.assertEqual(bulk.status_code, 200)
+        job.refresh_from_db()
+        self.assertEqual(job.group, group)
 
     def test_crea_un_gruppo_con_membri_compatibili(self):
         services.sync_profiles(

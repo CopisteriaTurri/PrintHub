@@ -202,6 +202,19 @@ class ProfileGroup(models.Model):
         return self.name
 
 
+def protect_unassigned_group_jobs(collector, field, jobs, using):
+    """I lavori ancora in attesa di un agente hanno bisogno del gruppo."""
+    unassigned = Q(state=Job.State.QUEUED, agent__isnull=True)
+    pending = list(jobs.filter(unassigned))
+    if pending:
+        raise models.ProtectedError(
+            "Il gruppo ha lavori in coda ancora senza agente.", pending
+        )
+    # Ricontrolla al momento dell'UPDATE: un nuovo lavoro in coda resta
+    # collegato al gruppo e la FK blocca la cancellazione.
+    models.SET_NULL(collector, field, jobs.exclude(unassigned), using)
+
+
 class Job(models.Model):
     """Un lavoro di stampa: un file con un profilo (§3, §4)."""
 
@@ -237,7 +250,7 @@ class Job(models.Model):
         ProfileGroup,
         null=True,
         blank=True,
-        on_delete=models.SET_NULL,
+        on_delete=protect_unassigned_group_jobs,
         related_name="jobs",
     )
     agent = models.ForeignKey(

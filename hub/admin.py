@@ -170,6 +170,8 @@ class ProfileGroupForm(forms.ModelForm):
             )
         absent = [] if data.get("remove_absent") else self.absent
         members = sorted({p.name for p in profiles} | set(absent))
+        # Il POST della scheda admin resta in transazione fino al salvataggio.
+        services.lock_profile_names(tenant.pk)
         try:
             options = services.validate_group(
                 tenant, data["name"], members, group_pk=self.instance.pk, absent=absent

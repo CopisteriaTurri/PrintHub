@@ -26,6 +26,7 @@ from .models import (
     JobEvent,
     Profile,
     ProfileGroup,
+    Tenant,
     WebhookDelivery,
     WebhookDestination,
 )
@@ -185,6 +186,10 @@ def client_profiles(api_key):
 # --- Gruppi di profili ------------------------------------------------------
 
 
+def _option_value(value):
+    return json.dumps(value, sort_keys=True)
+
+
 def options_signature(options):
     """Le opzioni ridotte a quello che conta per validare un lavoro: nomi,
     valori ammessi e default. Le etichette possono cambiare da un membro all'altro.
@@ -193,13 +198,10 @@ def options_signature(options):
     dichiararne di tipi diversi (`1` e `"a"`), che `sorted` non sa confrontare,
     e così `1`, `"1"` e `true` restano distinti."""
 
-    def as_json(value):
-        return json.dumps(value, sort_keys=True)
-
     return {
         name: {
-            "default": as_json(spec.get("default")),
-            "values": sorted(as_json(v["value"]) for v in spec.get("values", [])),
+            "default": _option_value(spec.get("default")),
+            "values": sorted(_option_value(v["value"]) for v in spec.get("values", [])),
         }
         for name, spec in (options or {}).items()
     }
@@ -233,13 +235,15 @@ def group_accepts(group, members=None):
 
 def group_to_dict(group):
     members = group_member_profiles(group)
+    accepts = group_accepts(group, members)
     return {
         "name": group.name,
         "agent": None,
         "description": group.description,
-        "accepts": group_accepts(group, members),
+        "accepts": accepts,
         # Online se almeno un membro può ricevere lavori in questo momento.
-        "online": any(p.agent.online and member_compatible(group, p) for p in members),
+        "online": bool(accepts)
+        and any(p.agent.online and member_compatible(group, p) for p in members),
         "options": group.options,
         "members": [{"name": p.name, "online": p.agent.online} for p in members],
     }
@@ -271,6 +275,11 @@ def group_members_status(group):
             }
         )
     return out
+
+
+def lock_profile_names(tenant_id):
+    """Serializza le dichiarazioni dei profili e i salvataggi dei gruppi."""
+    Tenant.objects.select_for_update(no_key=True).get(pk=tenant_id)
 
 
 def validate_group(tenant, name, members, group_pk=None, absent=()):
@@ -741,6 +750,7 @@ def sync_profiles(agent, declared):
     if current.revoked_at is not None:
         raise HubError("connection_replaced", "connessione non più attiva")
 
+    lock_profile_names(current.tenant_id)
     rejected = []
     kept = set()
     if not isinstance(declared, list):
@@ -916,18 +926,14 @@ def pending_offers(agent, job_id=None):
     if job_id:
         qs = qs.filter(pk=job_id)
     expire_overdue(qs)
-    jobs = list(qs.order_by("created_at"))
-    if jobs:
-        with transaction.atomic():
-            # Solo i lavori ancora suoi: uno appena riassegnato non deve far
-            # partire il timer di conferma del nuovo agente.
-            Job.objects.filter(pk__in=[j.pk for j in jobs], agent=agent).update(
-                offered_at=timezone.now()
-            )
+    with transaction.atomic():
+        jobs = list(qs.select_for_update().order_by("created_at", "pk"))
+        if jobs:
+            qs.filter(pk__in=[j.pk for j in jobs]).update(offered_at=timezone.now())
             JobEvent.objects.bulk_create(
                 [JobEvent(job=j, kind="offer_attempt", source="hub") for j in jobs]
             )
-    return [offer_message(j) for j in jobs]
+        return [offer_message(j) for j in jobs]
 
 
 def _member_load(profile):
@@ -945,7 +951,16 @@ def _member_load(profile):
     )
 
 
-def assign_group_job(job_id, now=None):
+def _accepts_stored_options(profile, options):
+    declared = profile.options or {}
+    return all(
+        _option_value(value)
+        in {_option_value(v["value"]) for v in declared.get(name, {}).get("values", [])}
+        for name, value in options.items()
+    )
+
+
+def assign_group_job(job_id):
     """Sceglie agente e stampante per un lavoro di gruppo. Restituisce True se
     il lavoro è passato a un membro nuovo.
 
@@ -953,10 +968,8 @@ def assign_group_job(job_id, now=None):
     scaricato, e solo se non ha ancora un agente, se il suo agente è offline o
     se non ha confermato entro PRINTHUB_REOFFER_AFTER. Il lock sulla riga (o la
     transazione IMMEDIATE su SQLite) esclude il download in parallelo: vedi
-    `can_download`.
+    `download_job_file`.
     """
-    now = now or timezone.now()
-    cutoff = now - timedelta(seconds=settings.PRINTHUB_REOFFER_AFTER)
     with transaction.atomic():
         job = (
             Job.objects.select_for_update()
@@ -965,12 +978,13 @@ def assign_group_job(job_id, now=None):
                 state=Job.State.QUEUED,
                 group__isnull=False,
                 downloaded_at__isnull=True,
-                expires_at__gt=now,
             )
             .first()
         )
-        if job is None:
+        now = timezone.now()
+        if job is None or job.expires_at <= now:
             return False
+        cutoff = now - timedelta(seconds=settings.PRINTHUB_REOFFER_AFTER)
         group = ProfileGroup.objects.filter(
             pk=job.group_id, tenant_id=job.tenant_id
         ).first()
@@ -992,6 +1006,7 @@ def assign_group_job(job_id, now=None):
             if p.agent_id in online
             and job.mime in p.accepts
             and member_compatible(group, p)
+            and _accepts_stored_options(p, job.options)
         ]
         # Un agente che non ha confermato non riceve di nuovo lo stesso lavoro,
         # se c'è un'alternativa.
@@ -1036,7 +1051,7 @@ def assign_group_job(job_id, now=None):
                 "previous_agent": previous,
             },
         )
-        transaction.on_commit(lambda: notify.job_created(job))
+        transaction.on_commit(lambda: notify.job_created(job), robust=True)
     return True
 
 
@@ -1055,10 +1070,10 @@ def assign_group_jobs(tenant_id):
             expires_at__gt=now,
         )
         .filter(Q(agent__isnull=True) | ~Q(agent__in=online) | Q(offered_at__lt=cutoff))
-        .order_by("created_at")
+        .order_by("created_at", "pk")
         .values_list("pk", flat=True)
     )
-    return sum(assign_group_job(job_id, now) for job_id in ids)
+    return sum(assign_group_job(job_id) for job_id in ids)
 
 
 def stale_offers(agent):
@@ -1172,11 +1187,11 @@ def reject_job(agent, job_id, code, message=""):
     )
 
 
-def can_download(agent, job_id):
+def download_job_file(agent, job_id):
     """Il file si serve solo all'agente assegnato e solo finché deve stamparlo.
 
-    Registra il primo download nella stessa transazione che controlla
-    l'assegnazione: dopo, il lavoro non passa più a un altro membro del gruppo;
+    Legge il file e registra il primo download nella stessa transazione che
+    controlla l'assegnazione: dopo, il lavoro non passa più a un altro membro del gruppo;
     prima, un lavoro riassegnato non si scarica più dal vecchio agente.
     """
     with transaction.atomic():
@@ -1191,11 +1206,15 @@ def can_download(agent, job_id):
             .exclude(file="")
             .first()
         )
-        if job is not None and job.downloaded_at is None:
+        if job is None:
+            return None
+        with job.file.open("rb") as file:
+            data = file.read()
+        if job.downloaded_at is None:
             job.downloaded_at = timezone.now()
             job.save(update_fields=["downloaded_at"])
             record_event(job, "downloaded", "agent")
-    return job
+        return data, job.mime
 
 
 # --- Manutenzione -----------------------------------------------------------

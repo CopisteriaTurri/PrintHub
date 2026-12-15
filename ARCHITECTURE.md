@@ -74,7 +74,8 @@ suo. Il protocollo dell'agente non cambia: l'agente vede solo i propri profili.
 
 - **Nomi.** Il nome del gruppo non può essere quello di un profilo del tenant
   (`validate_group`), e un agente che dichiara il nome di un gruppo riceve
-  `profile_conflict` con un `message` al posto di `owner`. I membri si
+  `profile_conflict` con un `message` al posto di `owner`. Dichiarazione e
+  salvataggio nell'admin condividono il lock sulla riga del tenant. I membri si
   salvano per nome, non come chiave esterna: un profilo cancellato e poi
   ridichiarato (es. agente revocato e riabilitato) torna membro da solo.
   Per lo stesso motivo salvare il gruppo nell'admin conserva i membri che oggi
@@ -86,17 +87,22 @@ suo. Il protocollo dell'agente non cambia: l'agente vede solo i propri profili.
   riferimento per i membri. Un agente che poi cambia le opzioni non viene
   rifiutato (il suo profilo singolo funziona), ma il membro esce dalla
   distribuzione e l'admin lo segnala (`group_members_status`). `accepts` del
-  gruppo è l'intersezione di quelli dei membri compatibili.
+  gruppo è l'intersezione di quelli dei membri compatibili. Il gruppo risulta
+  online se l'intersezione contiene almeno un formato e un membro compatibile
+  è online.
 - **Creazione.** Il lavoro congela il gruppo (`group`, e `profile_name` = nome
   del gruppo); `agent` e `printer` restano vuoti finché non si sceglie un
   membro. Il client che vuole una stampante precisa usa il nome del membro:
   il lavoro è allora un lavoro normale, senza gruppo, e non si sposta mai.
+  La cancellazione del gruppo è bloccata finché ha lavori in coda senza agente.
 - **Assegnazione alla consegna** (`assign_group_job`). Tra i membri compatibili
-  con un agente online e che accettano il tipo del file vince quello con meno
+  con un agente online e che accettano il tipo del file e le opzioni salvate
+  sul lavoro vince quello con meno
   lavori `dispatched`/`spooled`; a parità quello con meno lavori in coda già
   assegnati, poi il nome. Il lavoro registra agente, stampante e
   `assigned_profile` (il nome che l'agente riceve nel `job.offer`) e un evento
-  `assigned`; la notifica parte in `on_commit`. Si tenta alla creazione, a
+  `assigned`; la notifica parte in `on_commit`. Un errore della notifica
+  viene registrato nel log e il controllo periodico resta attivo. Si tenta alla creazione, a
   ogni `hello` di un agente del tenant e a ogni giro di `stale_offers` di
   qualunque agente collegato del tenant (`assign_group_jobs`): un lavoro
   senza membri online aspetta in coda e scade come gli altri.
@@ -108,9 +114,10 @@ suo. Il protocollo dell'agente non cambia: l'agente vede solo i propri profili.
   essendo il più scarico, si riprenderebbe il lavoro). Un lavoro scaricato,
   `dispatched` o oltre resta al suo agente anche se va offline: con una
   dye-sub spostarlo vorrebbe dire rischiare la stampa doppia.
-- **Download contro riassegnazione.** `can_download` registra il primo
-  download (`downloaded_at`, evento `downloaded`) nella stessa transazione che
-  verifica l'assegnazione, con il lock sulla riga del lavoro;
+- **Download contro riassegnazione.** `download_job_file` verifica
+  l'assegnazione e legge il file con il lock sulla riga del lavoro. Registra
+  il primo download (`downloaded_at`, evento `downloaded`) solo se la lettura
+  riesce, nella stessa transazione;
   `assign_group_job` ricontrolla `downloaded_at` e l'agente sotto lo stesso
   lock. Su PostgreSQL è `select_for_update`, su SQLite le scritture sono già
   serializzate da `BEGIN IMMEDIATE`. Delle due operazioni vince la prima: dopo
@@ -148,7 +155,7 @@ Riproporre un lavoro è sempre sicuro: l'agente scarta i doppioni col suo
 registro (§6). Per questo l'hub può permettersi di essere ridondante invece che
 preciso.
 
-L'agente scarica il file da `GET /agent/v1/jobs/<id>/file` (`can_download`:
+L'agente scarica il file da `GET /agent/v1/jobs/<id>/file` (`download_job_file`:
 solo l'agente assegnato, solo in `queued`/`dispatched`, solo se il file non è
 già stato cancellato; il primo download si registra in `downloaded_at`), poi
 risponde `job.ack` → `dispatched`.
