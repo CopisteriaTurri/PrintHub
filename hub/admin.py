@@ -6,6 +6,7 @@ API key e token degli agenti si creano con i comandi `create_api_key` e
 
 from django import forms
 from django.contrib import admin
+from django.core.signing import Signer
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 
@@ -126,9 +127,27 @@ class ProfileGroupForm(forms.ModelForm):
         required=False,
     )
 
+    members_snapshot = forms.CharField(required=False, widget=forms.HiddenInput)
+
     class Meta:
         model = ProfileGroup
         fields = ["tenant", "name", "description"]
+
+    @staticmethod
+    def member_availability(group):
+        present = Profile.objects.filter(
+            tenant_id=group.tenant_id,
+            name__in=group.members,
+            agent__revoked_at__isnull=True,
+        )
+        names = {p.name for p in present}
+        return present, [name for name in group.members if name not in names]
+
+    @staticmethod
+    def snapshot(group, absent):
+        return Signer(salt="hub.ProfileGroupForm").sign_object(
+            [group.pk, group.members, absent]
+        )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -139,14 +158,8 @@ class ProfileGroupForm(forms.ModelForm):
         # nel gruppo, salvo scelta esplicita.
         self.absent = []
         if self.instance.pk:
-            present = Profile.objects.filter(
-                tenant_id=self.instance.tenant_id,
-                name__in=self.instance.members,
-                agent__revoked_at__isnull=True,
-            )
-            field.initial = present
-            names = {p.name for p in present}
-            self.absent = [m for m in self.instance.members if m not in names]
+            field.initial, self.absent = self.member_availability(self.instance)
+            self.initial["members_snapshot"] = self.snapshot(self.instance, self.absent)
         if self.absent:
             field.required = False
             self.fields["remove_absent"].help_text = (
@@ -168,10 +181,23 @@ class ProfileGroupForm(forms.ModelForm):
             raise forms.ValidationError(
                 "I membri devono appartenere al tenant del gruppo."
             )
-        absent = [] if data.get("remove_absent") else self.absent
-        members = sorted({p.name for p in profiles} | set(absent))
         # Il POST della scheda admin resta in transazione fino al salvataggio.
         services.lock_profile_names(tenant.pk)
+        absent = []
+        if self.instance.pk:
+            current = ProfileGroup.objects.filter(
+                pk=self.instance.pk, tenant=tenant
+            ).first()
+            if current is None:
+                raise forms.ValidationError("Il gruppo è stato eliminato.")
+            _, absent = self.member_availability(current)
+            if data.get("members_snapshot") != self.snapshot(current, absent):
+                raise forms.ValidationError(
+                    "I membri disponibili sono cambiati. Ricarica la pagina prima di salvare."
+                )
+            if data.get("remove_absent"):
+                absent = []
+        members = sorted({p.name for p in profiles} | set(absent))
         try:
             options = services.validate_group(
                 tenant, data["name"], members, group_pk=self.instance.pk, absent=absent
@@ -202,7 +228,7 @@ class ProfileGroupAdmin(admin.ModelAdmin):
             return fields
         if any(m["status"] == "missing" for m in services.group_members_status(obj)):
             fields.append("remove_absent")
-        return fields + ["members_status"]
+        return fields + ["members_snapshot", "members_status"]
 
     @admin.display(description="membri")
     def member_names(self, obj):

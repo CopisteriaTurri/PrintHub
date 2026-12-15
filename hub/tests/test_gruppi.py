@@ -679,11 +679,36 @@ class GruppiAdminTests(TestCase):
         )
         self.assertContains(change, "escluso: opzioni diverse da quelle del gruppo")
 
+    def group_change_url(self):
+        return reverse("admin:hub_profilegroup_change", args=[self.w["group"].pk])
+
     def change_group(self, **data):
-        return self.client.post(
-            reverse("admin:hub_profilegroup_change", args=[self.w["group"].pk]),
-            {"name": "foto", "description": "10x15", **data},
+        url = self.group_change_url()
+        if "members_snapshot" not in data:
+            form = self.client.get(url).context["adminform"].form
+            data["members_snapshot"] = form["members_snapshot"].value()
+        return self.client.post(url, {"name": "foto", "description": "10x15", **data})
+
+    def test_il_form_aperto_prima_del_ritorno_di_un_membro_va_ricaricato(self):
+        services.sync_profiles(self.w["b"], [])
+        form = self.client.get(self.group_change_url()).context["adminform"].form
+        services.sync_profiles(self.w["b"], [foto("foto-b", "DNP B")])
+
+        stale = self.change_group(
+            member_profiles=self.profile_pks("foto-a"),
+            members_snapshot=form["members_snapshot"].value(),
         )
+        self.assertContains(stale, "Ricarica la pagina")
+        group = self.w["group"]
+        group.refresh_from_db()
+        self.assertEqual(group.members, ["foto-a", "foto-b"])
+        self.assertEqual(group.description, "")
+
+        fresh = self.change_group(member_profiles=self.profile_pks("foto-a", "foto-b"))
+        self.assertEqual(fresh.status_code, 302)
+        group.refresh_from_db()
+        self.assertEqual(group.description, "10x15")
+        self.assertEqual(group.members, ["foto-a", "foto-b"])
 
     def test_salvare_il_gruppo_conserva_i_membri_assenti(self):
         # L'agente di foto-b è revocato: il suo profilo non esiste più.
@@ -776,6 +801,36 @@ class OpzioniDiTipoMistoTests(TempMediaMixin, TestCase):
             {"profile": "gruppo-misto"},
         )
         self.assertEqual(job.agent, agent)
+
+    def test_default_numerico_equivalente_si_puo_assegnare(self):
+        w = make_group_world()
+        tenant = w["tenant"]
+        opzioni = {"carta": {"default": 1.0, "values": [{"value": 1}]}}
+        a, b = w["a"], w["b"]
+        for agent, name in ((a, "foto-a"), (b, "foto-b")):
+            self.assertEqual(
+                services.sync_profiles(agent, [foto(name, "DNP", opzioni)]), []
+            )
+        group = w["group"]
+        group.options = services.validate_group(
+            tenant, group.name, group.members, group_pk=group.pk
+        )
+        group.save(update_fields=["options"])
+        job, _ = services.create_job(
+            w["key"], "k1", SimpleUploadedFile("f.pdf", PDF), {"profile": "foto"}
+        )
+        self.assertIsNone(job.agent)
+        self.assertEqual(job.options, {"carta": 1.0})
+
+        services.agent_connected(b, "canale-b")
+        self.assertTrue(services.assign_group_job(job.pk))
+        job.refresh_from_db()
+        self.assertEqual(job.agent, b)
+        self.assertEqual(job.options, {"carta": 1.0})
+
+        with self.assertRaises(services.HubError) as error:
+            services.resolve_options(group, {"carta": "1"})
+        self.assertEqual(error.exception.code, "invalid_option")
 
 
 class LockSugliAgentiTests(GruppiTestCase):

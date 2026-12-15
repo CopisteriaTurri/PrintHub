@@ -187,7 +187,15 @@ def client_profiles(api_key):
 
 
 def _option_value(value):
+    # JSON ha un solo tipo numerico: 1 e 1.0 rappresentano lo stesso valore.
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
     return json.dumps(value, sort_keys=True)
+
+
+def _option_value_is_allowed(value, choices):
+    key = _option_value(value)
+    return any(key == _option_value(choice["value"]) for choice in choices)
 
 
 def options_signature(options):
@@ -385,12 +393,13 @@ def resolve_options(profile, chosen):
             )
     effective = {}
     for name, spec in declared.items():
-        allowed = [v["value"] for v in spec.get("values", [])]
+        allowed = spec.get("values", [])
         value = chosen.get(name, spec.get("default"))
-        if value not in allowed:
+        if not _option_value_is_allowed(value, allowed):
+            labels = ", ".join(str(choice["value"]) for choice in allowed)
             raise HubError(
                 "invalid_option",
-                f"valore «{value}» non ammesso per «{name}» (ammessi: {', '.join(allowed)})",
+                f"valore «{value}» non ammesso per «{name}» (ammessi: {labels})",
             )
         effective[name] = value
     return effective
@@ -727,7 +736,7 @@ def _clean_options(raw):
                 {"value": v["value"], "label": str(v.get("label") or v["value"])[:100]}
             )
         default = spec.get("default")
-        if default not in [v["value"] for v in clean_values]:
+        if not _option_value_is_allowed(default, clean_values):
             raise ValueError(f"opzione «{name}»: default non tra i valori")
         out[name] = {
             "label": str(spec.get("label") or name)[:100],
@@ -954,8 +963,7 @@ def _member_load(profile):
 def _accepts_stored_options(profile, options):
     declared = profile.options or {}
     return all(
-        _option_value(value)
-        in {_option_value(v["value"]) for v in declared.get(name, {}).get("values", [])}
+        _option_value_is_allowed(value, declared.get(name, {}).get("values", []))
         for name, value in options.items()
     )
 

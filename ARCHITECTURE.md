@@ -80,7 +80,8 @@ suo. Il protocollo dell'agente non cambia: l'agente vede solo i propri profili.
   ridichiarato (es. agente revocato e riabilitato) torna membro da solo.
   Per lo stesso motivo salvare il gruppo nell'admin conserva i membri che oggi
   non hanno un profilo attivo (elencati nel form): si tolgono solo spuntando
-  «togli i membri assenti».
+  «togli i membri assenti». Se nel frattempo cambia la disponibilità dei
+  membri, l’admin chiede di ricaricare la scheda prima di salvare.
 - **Opzioni.** Al salvataggio nell'admin i membri devono avere opzioni
   compatibili (stessi nomi, valori e default; le etichette contano poco) e il
   gruppo ne salva una copia in `options`: è quella che vedono i client e il
