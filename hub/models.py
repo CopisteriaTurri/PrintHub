@@ -116,6 +116,16 @@ class Agent(models.Model):
         )
         return agent, value
 
+    @classmethod
+    def online_filter(cls, now=None):
+        """Lo stesso criterio di `online`, come filtro per le query."""
+        threshold = (now or timezone.now()) - timedelta(
+            seconds=settings.PRINTHUB_AGENT_OFFLINE_AFTER
+        )
+        return Q(revoked_at__isnull=True, last_seen_at__gte=threshold) & ~Q(
+            channel_name=""
+        )
+
     @property
     def online(self):
         return bool(
@@ -158,6 +168,53 @@ class Profile(models.Model):
         return self.name
 
 
+class ProfileGroup(models.Model):
+    """Più profili uguali (es. stampanti foto identiche) sotto un nome solo.
+
+    Si configura nell'admin. Il client manda i lavori al nome del gruppo e
+    l'hub sceglie il membro alla consegna (ARCHITECTURE.md §3). I membri sono
+    nomi di profili, non chiavi esterne: un profilo che sparisce e torna (es.
+    agente revocato e riabilitato) resta membro.
+    """
+
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="profile_groups"
+    )
+    name = models.CharField("nome", max_length=64)
+    description = models.CharField("descrizione", max_length=300, blank=True)
+    members = models.JSONField("membri", default=list)
+    # Opzioni comuni ai membri, fissate al salvataggio nell'admin: sono quelle
+    # mostrate ai client e il riferimento per la compatibilità dei membri.
+    options = models.JSONField(default=dict, blank=True, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "gruppo di profili"
+        verbose_name_plural = "gruppi di profili"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "name"], name="profile_group_name_per_tenant"
+            )
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+def protect_unassigned_group_jobs(collector, field, jobs, using):
+    """I lavori ancora in attesa di un agente hanno bisogno del gruppo."""
+    unassigned = Q(state=Job.State.QUEUED, agent__isnull=True)
+    pending = list(jobs.filter(unassigned))
+    if pending:
+        raise models.ProtectedError(
+            "Il gruppo ha lavori in coda ancora senza agente.", pending
+        )
+    # Ricontrolla al momento dell'UPDATE: un nuovo lavoro in coda resta
+    # collegato al gruppo e la FK blocca la cancellazione.
+    models.SET_NULL(collector, field, jobs.exclude(unassigned), using)
+
+
 class Job(models.Model):
     """Un lavoro di stampa: un file con un profilo (§3, §4)."""
 
@@ -187,7 +244,21 @@ class Job(models.Model):
     # Nome del profilo al momento della richiesta: resta nello storico anche se
     # il profilo sparisce.
     profile_name = models.CharField(max_length=64)
-    agent = models.ForeignKey(Agent, on_delete=models.PROTECT, related_name="jobs")
+    # Gruppo richiesto dal client: agente e stampante si scelgono alla consegna,
+    # quindi restano vuoti finché nessun membro è disponibile.
+    group = models.ForeignKey(
+        ProfileGroup,
+        null=True,
+        blank=True,
+        on_delete=protect_unassigned_group_jobs,
+        related_name="jobs",
+    )
+    agent = models.ForeignKey(
+        Agent, null=True, blank=True, on_delete=models.PROTECT, related_name="jobs"
+    )
+    # Profilo dell'agente che stampa: è quello che riceve nel job.offer. Uguale
+    # a `profile_name`, tranne per i lavori di un gruppo.
+    assigned_profile = models.CharField(max_length=64, blank=True)
     printer = models.CharField(max_length=300, blank=True)
     options = models.JSONField(default=dict, blank=True)
     copies = models.PositiveIntegerField(default=1)
@@ -202,6 +273,9 @@ class Job(models.Model):
     file_size = models.PositiveBigIntegerField()
     mime = models.CharField(max_length=50)
     file_purged_at = models.DateTimeField(null=True, blank=True)
+    # Primo download del file da parte dell'agente: da lì il lavoro non può più
+    # passare a un altro membro del gruppo.
+    downloaded_at = models.DateTimeField(null=True, blank=True)
 
     state = models.CharField(
         max_length=12, choices=State, default=State.QUEUED, db_index=True

@@ -225,7 +225,7 @@ class PurgeTests(ServicesTestCase):
         new.refresh_from_db()
         self.assertTrue(new.file)
         # Un lavoro senza file non si può più scaricare.
-        self.assertIsNone(services.can_download(self.agent, old.id))
+        self.assertIsNone(services.download_job_file(self.agent, old.id))
 
 
 class PresenzaTests(ServicesTestCase):

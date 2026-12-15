@@ -18,7 +18,7 @@ Autenticazione: `Authorization: Bearer phk_…` (API key del client).
 
 | Metodo | Percorso | Cosa fa |
 |---|---|---|
-| `GET` | `/api/v1/profiles` | Profili utilizzabili, con opzioni e stato online dell'agente |
+| `GET` | `/api/v1/profiles` | Profili e gruppi utilizzabili, con opzioni e stato online |
 | `POST` | `/api/v1/jobs` | Nuovo lavoro: multipart con `file` e `meta` (JSON), header `Idempotency-Key` |
 | `GET` | `/api/v1/jobs/<id>` | Stato di un lavoro |
 | `GET` | `/api/v1/jobs?client_ref=…` | Lavori di un documento (es. per chiedere «ristampare?») |
@@ -49,6 +49,8 @@ python manage.py create_api_key copisteria telefono --profile etichetta   # limi
 ```
 
 La revoca si fa dall'admin (`/admin/`, azione «Revoca» o campo `revoked_at` nella scheda): un agente revocato viene disconnesso subito e non riceve né aggiorna più lavori.
+
+**Gruppi di stampanti uguali** (es. due stampanti foto 10×15): nell'admin, «Gruppi di profili», si raccolgono sotto un nome nuovo (`foto-10x15`) i profili già dichiarati dagli agenti, con opzioni uguali. Il client manda i lavori al nome del gruppo e l'hub li dà al membro online meno carico; il nome di un membro resta utilizzabile per una stampante precisa. Un membro le cui opzioni cambiano esce dalla distribuzione e l'admin lo segnala. Dettagli in `ARCHITECTURE.md` §3.
 
 ## Sviluppo
 

@@ -21,6 +21,8 @@ def _send(agent_id, message):
 
 
 def job_created(job):
+    if job.agent_id is None:
+        return  # lavoro di gruppo ancora senza membro: lo assegnerà l'hub
     _send(job.agent_id, {"type": "hub.job_new", "job_id": job.id})
 
 

@@ -44,9 +44,7 @@ def client_api(view):
 @require_GET
 @client_api
 def profiles(request, key):
-    return JsonResponse(
-        {"profiles": [services.profile_to_dict(p) for p in services.profiles_for(key)]}
-    )
+    return JsonResponse({"profiles": services.client_profiles(key)})
 
 
 @require_http_methods(["GET", "POST"])
@@ -93,15 +91,15 @@ def agent_job_file(request, job_id):
         return error_response(
             "unauthorized", "token dell'agente mancante, non valido o revocato", 401
         )
-    job = services.can_download(agent, job_id)
-    if job is None:
+    download = services.download_job_file(agent, job_id)
+    if download is None:
         # Stessa risposta per "non esiste" e "non è tuo": non si rivela niente.
         return error_response("not_found", "file non disponibile", 404)
     # Risposta normale e non FileResponse: sotto ASGI Django leggerebbe comunque
     # tutto il file in memoria (e lo segnala con un warning). I file sono limitati
     # da PRINTHUB_MAX_FILE_SIZE.
-    with job.file.open("rb") as f:
-        return HttpResponse(f.read(), content_type=job.mime)
+    data, mime = download
+    return HttpResponse(data, content_type=mime)
 
 
 @require_GET

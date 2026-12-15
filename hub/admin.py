@@ -4,8 +4,11 @@ API key e token degli agenti si creano con i comandi `create_api_key` e
 `create_agent`, che mostrano il valore in chiaro una sola volta.
 """
 
+from django import forms
 from django.contrib import admin
+from django.core.signing import Signer
 from django.utils import timezone
+from django.utils.html import format_html, format_html_join
 
 from . import services
 from .models import (
@@ -15,6 +18,7 @@ from .models import (
     JobEvent,
     MaintenanceStatus,
     Profile,
+    ProfileGroup,
     Tenant,
     WebhookAttempt,
     WebhookDelivery,
@@ -104,6 +108,162 @@ class AgentAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request):
         return False  # si creano con `manage.py create_agent`
+
+
+class ProfileGroupForm(forms.ModelForm):
+    """I membri si scelgono tra i profili esistenti; si salvano per nome."""
+
+    member_profiles = forms.ModelMultipleChoiceField(
+        label="membri",
+        queryset=Profile.objects.select_related("tenant", "agent").order_by(
+            "tenant__name", "name"
+        ),
+        widget=admin.widgets.FilteredSelectMultiple("profili", is_stacked=False),
+        help_text="Profili con le stesse opzioni, dello stesso tenant del gruppo.",
+    )
+
+    remove_absent = forms.BooleanField(
+        label="togli i membri assenti",
+        required=False,
+    )
+
+    members_snapshot = forms.CharField(required=False, widget=forms.HiddenInput)
+
+    class Meta:
+        model = ProfileGroup
+        fields = ["tenant", "name", "description"]
+
+    @staticmethod
+    def member_availability(group):
+        present = Profile.objects.filter(
+            tenant_id=group.tenant_id,
+            name__in=group.members,
+            agent__revoked_at__isnull=True,
+        )
+        names = {p.name for p in present}
+        return present, [name for name in group.members if name not in names]
+
+    @staticmethod
+    def snapshot(group, absent):
+        return Signer(salt="hub.ProfileGroupForm").sign_object(
+            [group.pk, group.members, absent]
+        )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        field = self.fields["member_profiles"]
+        field.label_from_instance = lambda p: f"{p.tenant} / {p.name} ({p.agent})"
+        # Membri salvati senza un profilo attivo oggi (agente revocato, profilo
+        # tolto per un momento): non sono tra le scelte, ma salvando restano
+        # nel gruppo, salvo scelta esplicita.
+        self.absent = []
+        if self.instance.pk:
+            field.initial, self.absent = self.member_availability(self.instance)
+            self.initial["members_snapshot"] = self.snapshot(self.instance, self.absent)
+        if self.absent:
+            field.required = False
+            self.fields["remove_absent"].help_text = (
+                "Senza un profilo attivo oggi: "
+                + ", ".join(self.absent)
+                + ". Restano nel gruppo e riprendono a ricevere lavori quando un "
+                "agente li offre di nuovo; spunta per toglierli."
+            )
+
+    def clean(self):
+        data = super().clean()
+        tenant = data.get("tenant") or (
+            self.instance.tenant if self.instance.tenant_id else None
+        )
+        profiles = data.get("member_profiles")
+        if tenant is None or profiles is None or "name" not in data:
+            return data
+        if any(p.tenant_id != tenant.pk for p in profiles):
+            raise forms.ValidationError(
+                "I membri devono appartenere al tenant del gruppo."
+            )
+        # Il POST della scheda admin resta in transazione fino al salvataggio.
+        services.lock_profile_names(tenant.pk)
+        absent = []
+        if self.instance.pk:
+            current = ProfileGroup.objects.filter(
+                pk=self.instance.pk, tenant=tenant
+            ).first()
+            if current is None:
+                raise forms.ValidationError("Il gruppo è stato eliminato.")
+            _, absent = self.member_availability(current)
+            if data.get("members_snapshot") != self.snapshot(current, absent):
+                raise forms.ValidationError(
+                    "I membri disponibili sono cambiati. Ricarica la pagina prima di salvare."
+                )
+            if data.get("remove_absent"):
+                absent = []
+        members = sorted({p.name for p in profiles} | set(absent))
+        try:
+            options = services.validate_group(
+                tenant, data["name"], members, group_pk=self.instance.pk, absent=absent
+            )
+        except services.HubError as exc:
+            raise forms.ValidationError(exc.message) from None
+        if options is not None:
+            self.instance.options = options
+        self.instance.members = members
+        return data
+
+
+@admin.register(ProfileGroup)
+class ProfileGroupAdmin(admin.ModelAdmin):
+    form = ProfileGroupForm
+    list_display = ["name", "tenant", "member_names", "excluded_members"]
+    list_filter = ["tenant"]
+
+    def get_readonly_fields(self, request, obj=None):
+        # Il tenant non cambia: i membri e i lavori del gruppo restano suoi.
+        if obj is not None:
+            return ["tenant", "members_status"]
+        return []
+
+    def get_fields(self, request, obj=None):
+        fields = ["tenant", "name", "description", "member_profiles"]
+        if obj is None:
+            return fields
+        if any(m["status"] == "missing" for m in services.group_members_status(obj)):
+            fields.append("remove_absent")
+        return fields + ["members_snapshot", "members_status"]
+
+    @admin.display(description="membri")
+    def member_names(self, obj):
+        return ", ".join(obj.members)
+
+    @admin.display(description="fuori dalla distribuzione")
+    def excluded_members(self, obj):
+        excluded = [
+            m["name"] for m in services.group_members_status(obj) if m["status"] != "ok"
+        ]
+        return ", ".join(excluded) or "—"
+
+    @admin.display(description="stato dei membri")
+    def members_status(self, obj):
+        labels = {
+            "ok": "riceve i lavori del gruppo",
+            "incompatible": "escluso: opzioni diverse da quelle del gruppo",
+            "missing": "escluso: profilo non offerto da nessun agente attivo",
+        }
+        return format_html(
+            "<ul>{}</ul>",
+            format_html_join(
+                "",
+                "<li>{} ({}, {}): {}</li>",
+                (
+                    (
+                        m["name"],
+                        m["agent"] or "nessun agente",
+                        "online" if m["online"] else "offline",
+                        labels[m["status"]],
+                    )
+                    for m in services.group_members_status(obj)
+                ),
+            ),
+        )
 
 
 class StalledFilter(admin.SimpleListFilter):
